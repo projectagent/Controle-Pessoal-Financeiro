@@ -1,18 +1,27 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   computeTransactionMesReferencia,
   transacoesDoMes,
   mesReferenciaDe,
   type Transaction,
-  type Cartao,
   upsertCard,
-  loadCards,
   addTransaction,
+  loadTransactions,
+  zerarAplicativo,
 } from "@/lib/finance";
+import { startTestServer, type TestServerHandle } from "./helpers/test-server";
 
 describe("Credit Card Closing Day & Dashboard Reference Month", () => {
-  beforeEach(() => {
+  let srv: TestServerHandle;
+
+  beforeEach(async () => {
     localStorage.clear();
+    srv = await startTestServer();
+    await zerarAplicativo();
+  });
+
+  afterEach(async () => {
+    await srv.close();
   });
 
   it("calcula mesReferencia no mês corrente quando compra no C6 (fechamento 14) é feita no dia 9 (9 < 14)", () => {
@@ -21,14 +30,11 @@ describe("Credit Card Closing Day & Dashboard Reference Month", () => {
   });
 
   it("calcula mesReferencia no próximo mês quando compra no C6 (fechamento 14) é feita no dia 14 ou após (>= 14)", () => {
-    const mesFechamento = computeTransactionMesReferencia("2026-11-14", "CREDIT_CARD", 14);
-    expect(mesFechamento).toBe("2026-12");
-
-    const mesApos = computeTransactionMesReferencia("2026-11-15", "CREDIT_CARD", 14);
-    expect(mesApos).toBe("2026-12");
+    expect(computeTransactionMesReferencia("2026-11-14", "CREDIT_CARD", 14)).toBe("2026-12");
+    expect(computeTransactionMesReferencia("2026-11-15", "CREDIT_CARD", 14)).toBe("2026-12");
   });
 
-  it("mesReferenciaDe resolve o fechamento correto do cartão pelo account_id e nome", () => {
+  it("mesReferenciaDe resolve o fechamento correto do cartão pelo account_id", () => {
     upsertCard({ id: "card_c6", nome: "C6", limite: 5000, fechamento: 14, vencimento: 21 });
 
     const tx: Transaction = {
@@ -36,38 +42,32 @@ describe("Credit Card Closing Day & Dashboard Reference Month", () => {
       tipo: "despesa",
       valor: 302.96,
       categoria: "Outros",
-      conta: "Crédito",
+      payment_method: "Crédito",
       descricao: "Faculdade cartao c6",
       data: "2026-11-09",
       account_id: "card_c6",
     };
 
     expect(mesReferenciaDe(tx)).toBe("2026-11");
-
-    const doNovembro = transacoesDoMes([tx], "2026-11");
-    expect(doNovembro).toHaveLength(1);
-    expect(doNovembro[0].valor).toBe(302.96);
-
-    const doDezembro = transacoesDoMes([tx], "2026-12");
-    expect(doDezembro).toHaveLength(0);
+    expect(transacoesDoMes([tx], "2026-11")).toHaveLength(1);
+    expect(transacoesDoMes([tx], "2026-12")).toHaveLength(0);
   });
 
-  it("adiciona transação no cartão C6 com fechamento 14 e data 09/11 garantindo mesReferencia 2026-11", () => {
+  it("adiciona transação no cartão C6 com fechamento 14 e data 09/11 garantindo mesReferencia 2026-11", async () => {
     upsertCard({ id: "card_c6_real", nome: "C6", limite: 5000, fechamento: 14, vencimento: 21 });
 
-    addTransaction({
+    const ok = await addTransaction({
       tipo: "despesa",
       valor: 302.96,
       categoria: "Outros",
-      conta: "Crédito",
+      payment_method: "Crédito",
       descricao: "Faculdade cartao c6",
       data: "2026-11-09",
       account_id: "card_c6_real",
     });
 
-    const raw = localStorage.getItem("fin-transactions-v1") ?? "[]";
-    const txs: Transaction[] = JSON.parse(raw);
-    const saved = txs.find((t) => t.descricao === "Faculdade cartao c6");
+    expect(ok).toBe(true);
+    const saved = loadTransactions().find((t) => t.descricao === "Faculdade cartao c6");
     expect(saved).toBeDefined();
     expect(saved?.mesReferencia).toBe("2026-11");
   });

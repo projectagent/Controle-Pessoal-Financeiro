@@ -1,62 +1,345 @@
 import { useSyncExternalStore, useState, useEffect, useCallback } from "react";
-import { api, type DashboardSummaryResponse, type ThirdPartySummaryResponse } from "./api";
+import {
+  api,
+  ApiError,
+  type ApiAccount,
+  type ApiPocket,
+  type ApiTransaction,
+  type DashboardSummaryResponse,
+  type ThirdPartySummaryResponse,
+} from "./api";
 
-export type TxType = "receita" | "despesa";
+export type TxType = "receita" | "despesa" | "transferencia";
 export type ExpenseOwner = "Próprio" | "Terceiros";
 export interface Contact { id: string; name: string }
 export type TransactionAccountType = "CREDIT_CARD" | "CHECKING_ACCOUNT";
 export interface TransactionAccount { id: string; name: string; type: TransactionAccountType; closing_day?: number }
+
 export interface Transaction {
   id: string;
   tipo: TxType;
   valor: number;
-  asset_value?: number;
-  categoria: string;
-  conta: string;
   descricao: string;
+  categoria: string;
   data: string; // ISO yyyy-mm-dd
   mesReferencia?: string;
-  expense_owner?: ExpenseOwner;
-  contact_id?: string | null;
   account_id?: string | null;
+  destination_account_id?: string | null;
+  payment_method?: string | null;
+  /** @deprecated Alias for payment_method retained for compatibility. */
+  conta?: string;
+  contact_id?: string | null;
+  expense_owner?: ExpenseOwner;
   is_recurring?: boolean;
   is_paid?: boolean;
-  /** @deprecated Legacy payment label retained for compatibility with old records. */
-  conta_bancaria_id?: string;
-  cartao?: string | undefined;
   parcela?: number;
   totalParcelas?: number;
-  installment_group_id?: string | null;
   parcelaInicial?: number;
+  installment_group_id?: string | null;
+  asset_value?: number | null;
 }
+
+export interface NewTransactionInput {
+  tipo: TxType;
+  valor: number;
+  descricao: string;
+  categoria: string;
+  data: string;
+  mesReferencia?: string;
+  account_id?: string | null;
+  destination_account_id?: string | null;
+  payment_method?: string | null;
+  contact_id?: string | null;
+  is_recurring?: boolean;
+  is_paid?: boolean;
+  asset_value?: number | null;
+  installment_group_id?: string | null;
+  parcela?: number;
+  totalParcelas?: number;
+  parcelaInicial?: number;
+  /** @deprecated Use payment_method instead. */
+  conta?: string;
+}
+
+export type TransactionPatch = Partial<NewTransactionInput>;
 
 export interface Cartao { id: string; nome: string; limite: number; fechamento: number; vencimento: number }
 export type TipoContaBancaria = "corrente" | "poupanca" | "dinheiro";
 export interface ContaBancaria { id: string; nome: string; instituicao: string; tipo: TipoContaBancaria; saldoInicial: number }
 export interface Caixinha { id: string; contaBancariaId: string; nome: string; saldo: number }
 export interface FinanceSettings { monthly_spending_limit: number }
-const CARDS_KEY = "fin-cartoes-v1";
-const ACCOUNTS_KEY = "fin-contas-v1";
-const POCKETS_KEY = "fin-caixinhas-v1";
-const CONTACTS_KEY = "fin-contacts-v1";
-export const TRANSACTION_ACCOUNTS_KEY = "accounts";
-const LEGACY_TRANSACTION_ACCOUNTS_KEY = "fin-accounts-v1";
-const SETTINGS_KEY = "@FalaGrana:settings";
-const DEFAULT_SETTINGS: FinanceSettings = { monthly_spending_limit: 2000 };
-const seedCards = (): Cartao[] => [
-  { id: "principal", nome: "Cartão Principal", limite: 8000, fechamento: 5, vencimento: 12 },
-  { id: "viagem", nome: "Cartão Viagem", limite: 5000, fechamento: 20, vencimento: 28 },
-];
 
-/** Card id a credit transaction belongs to (accepts legacy name references; no card => "principal"). */
-export function cartaoDe(t: Transaction, cards: Cartao[] = loadCards()) {
-  if (t.account_id && cards.some((card) => card.id === t.account_id)) return t.account_id;
-  if (!t.cartao) return "principal";
-  return cards.find((c) => c.id === t.cartao || c.nome === t.cartao)?.id ?? t.cartao;
+export interface ApiStatus {
+  loaded: boolean;
+  online: boolean;
+  pending: number;
+  lastError: string | null;
+  errorSeq: number;
 }
+
+export interface ContasParaLancamento {
+  bancarias: TransactionAccount[];
+  cartoes: TransactionAccount[];
+}
+
+export const CATEGORIA_TRANSFERENCIA = "Transferência";
+export const CATEGORIAS = [
+  "Alimentação",
+  "Transporte",
+  "Moradia",
+  "Lazer",
+  "Saúde",
+  "Compras",
+  "Educação",
+  "Consórcio",
+  "Financiamento",
+  "Assinatura / Fixo",
+  "Salário",
+  "Freelance",
+  "Outros",
+];
+export const CONTAS = ["Débito", "Crédito", "Pix", "Dinheiro"];
+const DEFAULT_SETTINGS: FinanceSettings = { monthly_spending_limit: 2000 };
+export const META_GASTOS = DEFAULT_SETTINGS.monthly_spending_limit;
+
+// Legacy localStorage keys (only read once for one-time migration to SQLite, then deleted)
+const LEGACY_KEYS = {
+  cards: "fin-cartoes-v1",
+  accounts: "fin-contas-v1",
+  pockets: "fin-caixinhas-v1",
+  contacts: "fin-contacts-v1",
+  txs: "fin-transactions-v1",
+  txAccounts: "accounts",
+  legacyTxAccounts: "fin-accounts-v1",
+  settings: "@FalaGrana:settings",
+} as const;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 export const ym = (y: number, m: number) => `${y}-${pad(m + 1)}`; // m 0-based
+
+/** Current local date in YYYY-MM-DD (never UTC). */
+export function hojeLocal(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** Current local month in YYYY-MM (never UTC). */
+export function mesAtualLocal(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+}
+
+export function isTransfer(t: Pick<Transaction, "tipo">): boolean {
+  return t.tipo === "transferencia";
+}
+
+function genId(): string {
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+export function createInstallmentGroupId() {
+  return `installment-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory store (SQLite is the single source of truth)
+// ---------------------------------------------------------------------------
+let transactionsCache: Transaction[] = [];
+let cardsCache: Cartao[] = [];
+let bankAccountsCache: ContaBancaria[] = [];
+let pocketsCache: Caixinha[] = [];
+let contactsCache: Contact[] = [];
+let settingsCache: FinanceSettings = { ...DEFAULT_SETTINGS };
+let transactionAccountsCache: TransactionAccount[] = [];
+let contasParaLancamentoCache: ContasParaLancamento = { bancarias: [], cartoes: [] };
+let apiStatusCache: ApiStatus = {
+  loaded: false,
+  online: true,
+  pending: 0,
+  lastError: null,
+  errorSeq: 0,
+};
+
+const listeners = new Set<() => void>();
+let syncInFlight: Promise<void> | null = null;
+
+function notify() {
+  listeners.forEach((l) => l());
+}
+
+function subscribe(cb: () => void) {
+  listeners.add(cb);
+  return () => {
+    listeners.delete(cb);
+  };
+}
+
+function rebuildAccountDerivations() {
+  const cartoes: TransactionAccount[] = cardsCache.map((c) => ({
+    id: c.id,
+    name: c.nome,
+    type: "CREDIT_CARD" as const,
+    closing_day: c.fechamento,
+  }));
+  const bancarias: TransactionAccount[] = bankAccountsCache.map((b) => ({
+    id: b.id,
+    name: b.nome,
+    type: "CHECKING_ACCOUNT" as const,
+  }));
+  contasParaLancamentoCache = { bancarias, cartoes };
+  transactionAccountsCache = [...cartoes, ...bancarias];
+}
+
+function setApiStatus(patch: Partial<ApiStatus>) {
+  apiStatusCache = { ...apiStatusCache, ...patch };
+  notify();
+}
+
+function recordError(err: unknown, fallbackMsg: string) {
+  const message = err instanceof Error ? err.message : fallbackMsg;
+  const isOffline = !(err instanceof ApiError);
+  setApiStatus({
+    online: isOffline ? false : true,
+    lastError: message,
+    errorSeq: apiStatusCache.errorSeq + 1,
+  });
+}
+
+function mapApiAccount(a: ApiAccount): { card?: Cartao; bank?: ContaBancaria } {
+  if (a.type === "CREDIT_CARD") {
+    return {
+      card: {
+        id: a.id,
+        nome: a.name,
+        limite: Number(a.credit_limit ?? 0),
+        fechamento: Number(a.closing_day ?? 5),
+        vencimento: Number(a.due_day ?? 12),
+      },
+    };
+  }
+  const bankType: TipoContaBancaria =
+    a.bank_type === "poupanca" || a.bank_type === "dinheiro" ? a.bank_type : "corrente";
+  return {
+    bank: {
+      id: a.id,
+      nome: a.name,
+      instituicao: a.institution ?? "",
+      tipo: bankType,
+      saldoInicial: Number(a.initial_balance ?? 0),
+    },
+  };
+}
+
+function applyApiAccounts(list: ApiAccount[]) {
+  const nextCards: Cartao[] = [];
+  const nextBanks: ContaBancaria[] = [];
+  for (const raw of list) {
+    const mapped = mapApiAccount(raw);
+    if (mapped.card) nextCards.push(mapped.card);
+    if (mapped.bank) nextBanks.push(mapped.bank);
+  }
+  cardsCache = nextCards;
+  bankAccountsCache = nextBanks;
+  rebuildAccountDerivations();
+}
+
+function mapApiPocket(p: ApiPocket): Caixinha {
+  return {
+    id: p.id,
+    contaBancariaId: p.account_id,
+    nome: p.name,
+    saldo: Number(p.balance ?? 0),
+  };
+}
+
+function mapApiTransaction(t: ApiTransaction): Transaction {
+  const paymentMethod = t.payment_method ?? t.conta ?? null;
+  const tipo: TxType =
+    t.type === "transferencia" || t.tipo === "transferencia"
+      ? "transferencia"
+      : t.type === "receita" || t.tipo === "receita"
+        ? "receita"
+        : "despesa";
+  return {
+    id: t.id,
+    tipo,
+    valor: Number(t.amount ?? t.valor ?? 0),
+    descricao: t.description ?? t.descricao ?? "",
+    categoria: t.category ?? t.categoria ?? (tipo === "transferencia" ? CATEGORIA_TRANSFERENCIA : "Outros"),
+    data: (t.date ?? t.data ?? hojeLocal()).slice(0, 10),
+    mesReferencia: t.mesReferencia || undefined,
+    account_id: t.account_id ?? null,
+    destination_account_id: t.destination_account_id ?? null,
+    payment_method: paymentMethod,
+    conta: paymentMethod ?? undefined,
+    contact_id: tipo === "transferencia" ? null : (t.contact_id ?? null),
+    expense_owner: tipo !== "transferencia" && t.contact_id ? "Terceiros" : "Próprio",
+    is_recurring: Boolean(t.is_recurring),
+    is_paid: Boolean(t.is_paid),
+    parcela: t.current_installment ?? t.parcela ?? undefined,
+    totalParcelas: t.total_installments ?? t.totalParcelas ?? undefined,
+    parcelaInicial: t.installment_start ?? t.parcelaInicial ?? undefined,
+    installment_group_id: t.installment_group_id ?? t.grupoParcelasId ?? null,
+    asset_value: t.asset_value ?? t.valorBem ?? null,
+  };
+}
+
+function toApiTxPayload(t: Transaction): Record<string, unknown> {
+  return {
+    id: t.id,
+    type: t.tipo,
+    amount: t.valor,
+    description: t.descricao,
+    category: t.categoria,
+    date: t.data,
+    mesReferencia: t.mesReferencia ?? null,
+    account_id: t.account_id ?? null,
+    destination_account_id: t.destination_account_id ?? null,
+    payment_method: t.payment_method ?? t.conta ?? null,
+    contact_id: t.tipo === "transferencia" ? null : (t.contact_id ?? null),
+    is_recurring: Boolean(t.is_recurring),
+    is_paid: Boolean(t.is_paid),
+    current_installment: t.parcela ?? null,
+    total_installments: t.totalParcelas ?? null,
+    installment_start: t.parcelaInicial ?? null,
+    installment_group_id: t.installment_group_id ?? null,
+    asset_value: t.asset_value ?? null,
+  };
+}
+
+async function runMutation<T>(fn: () => Promise<T>, onRevert: () => void, fallbackMsg: string): Promise<boolean> {
+  setApiStatus({ pending: apiStatusCache.pending + 1 });
+  try {
+    await fn();
+    setApiStatus({
+      online: true,
+      pending: Math.max(0, apiStatusCache.pending - 1),
+    });
+    return true;
+  } catch (err) {
+    onRevert();
+    apiStatusCache = {
+      ...apiStatusCache,
+      pending: Math.max(0, apiStatusCache.pending - 1),
+    };
+    recordError(err, fallbackMsg);
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Date / Installment helpers
+// ---------------------------------------------------------------------------
+export function addMonths(isoDate: string, n: number) {
+  const [y, m, d] = isoDate.split("-").map(Number) as [number, number, number];
+  const last = new Date(y, m - 1 + n + 1, 0).getDate();
+  const dt = new Date(y, m - 1 + n, Math.min(d, last));
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+}
+
+export function deslocarMes(mes: string, n: number): string {
+  const [y, m] = mes.split("-").map(Number) as [number, number];
+  const d = new Date(y, m - 1 + n, 1);
+  return ym(d.getFullYear(), d.getMonth());
+}
 
 /** Month (yyyy-mm) of the invoice a purchase falls into. */
 export function faturaDe(t: Transaction, c: Cartao) {
@@ -65,20 +348,22 @@ export function faturaDe(t: Transaction, c: Cartao) {
   return ym(dt.getFullYear(), dt.getMonth());
 }
 
-export function addMonths(isoDate: string, n: number) {
-  const [y, m, d] = isoDate.split("-").map(Number) as [number, number, number];
-  const last = new Date(y, m - 1 + n + 1, 0).getDate();
-  const dt = new Date(y, m - 1 + n, Math.min(d, last));
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+/** Invoice month that is currently open for a card. */
+export function faturaAberta(c: Cartao, hoje = new Date()) {
+  const d = new Date(hoje.getFullYear(), hoje.getMonth() + (hoje.getDate() >= c.fechamento ? 1 : 0), 1);
+  return ym(d.getFullYear(), d.getMonth());
 }
 
-/** Generates N monthly installment rows using the provided amount as the unit installment value. */
 export function gerarParcelas(t: Omit<Transaction, "id">, n: number): Omit<Transaction, "id">[] {
   if (n <= 1) return [{ ...t }];
   return gerarParcelasUnitarias(t, 1, n);
 }
 
-export function gerarParcelasUnitarias(t: Omit<Transaction, "id">, parcelaInicial: number, totalParcelas: number): Omit<Transaction, "id">[] {
+export function gerarParcelasUnitarias(
+  t: Omit<Transaction, "id">,
+  parcelaInicial: number,
+  totalParcelas: number,
+): Omit<Transaction, "id">[] {
   const firstInstallment = Math.max(1, Math.min(999, Math.floor(parcelaInicial)));
   const total = Math.max(firstInstallment, Math.min(999, Math.floor(totalParcelas)));
   const groupId = t.installment_group_id ?? createInstallmentGroupId();
@@ -96,160 +381,6 @@ export function gerarParcelasUnitarias(t: Omit<Transaction, "id">, parcelaInicia
   }));
 }
 
-export const CATEGORIAS = [
-  "Alimentação", "Transporte", "Moradia", "Lazer", "Saúde", "Compras", "Educação", "Consórcio", "Financiamento", "Assinatura / Fixo", "Salário", "Freelance", "Outros",
-];
-export const CONTAS = ["Débito", "Crédito", "Pix", "Dinheiro"];
-export const META_GASTOS = DEFAULT_SETTINGS.monthly_spending_limit;
-
-const KEY = "fin-transactions-v1";
-
-function iso(offsetDays: number) {
-  const d = new Date();
-  d.setDate(d.getDate() - offsetDays);
-  return d.toISOString().slice(0, 10);
-}
-
-function seed(): Transaction[] {
-  return [
-    { id: "s1", tipo: "receita", valor: 6500, categoria: "Salário", conta: "Pix", descricao: "Salário mensal", data: iso(10) },
-    { id: "s2", tipo: "despesa", valor: 1800, categoria: "Moradia", conta: "Débito", descricao: "Aluguel", data: iso(9) },
-    { id: "s3", tipo: "despesa", valor: 420.5, categoria: "Alimentação", conta: "Crédito", descricao: "Supermercado", data: iso(7) },
-    { id: "s4", tipo: "despesa", valor: 89.9, categoria: "Lazer", conta: "Crédito", descricao: "Cinema", data: iso(5) },
-    { id: "s5", tipo: "despesa", valor: 150, categoria: "Transporte", conta: "Débito", descricao: "Combustível", data: iso(4) },
-    { id: "s6", tipo: "receita", valor: 900, categoria: "Freelance", conta: "Pix", descricao: "Projeto freelance", data: iso(3) },
-    { id: "s7", tipo: "despesa", valor: 210, categoria: "Saúde", conta: "Débito", descricao: "Farmácia", data: iso(2) },
-    ...gerarParcelas({ tipo: "despesa", valor: 240, categoria: "Compras", conta: "Crédito", cartao: "principal", descricao: "Notebook", data: iso(20) }, 10).map((t, i) => ({ ...t, id: `s9-${i}` })),
-    { id: "s10", tipo: "despesa", valor: 640, categoria: "Lazer", conta: "Crédito", cartao: "viagem", descricao: "Passagem aérea", data: iso(6) },
-    { id: "s8", tipo: "despesa", valor: 330, categoria: "Compras", conta: "Crédito", descricao: "Roupas", data: iso(1) },
-  ];
-}
-
-let cache: Transaction[] | null = null;
-const listeners = new Set<() => void>();
-const EMPTY: Transaction[] = [];
-let contactsCache: Contact[] | null = null;
-const EMPTY_CONTACTS: Contact[] = [];
-let transactionAccountsCache: TransactionAccount[] | null = null;
-const EMPTY_TRANSACTION_ACCOUNTS: TransactionAccount[] = [];
-let settingsCache: FinanceSettings | null = null;
-
-export function loadFinanceSettings(): FinanceSettings {
-  if (settingsCache) return settingsCache;
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    const stored: Partial<FinanceSettings> = raw ? JSON.parse(raw) : {};
-    const configuredLimit = Number(stored.monthly_spending_limit);
-    settingsCache = {
-      monthly_spending_limit: Number.isFinite(configuredLimit) && configuredLimit > 0
-        ? configuredLimit
-        : DEFAULT_SETTINGS.monthly_spending_limit,
-    };
-    if (!raw || settingsCache.monthly_spending_limit !== stored.monthly_spending_limit) {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsCache));
-    }
-  } catch {
-    settingsCache = { ...DEFAULT_SETTINGS };
-  }
-  return settingsCache;
-}
-
-export function updateMonthlySpendingLimit(limit: number) {
-  if (!Number.isFinite(limit) || limit <= 0) return false;
-  settingsCache = { monthly_spending_limit: limit };
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsCache));
-  listeners.forEach((listener) => listener());
-  return true;
-}
-
-export function useFinanceSettings() {
-  return useSyncExternalStore(
-    (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    loadFinanceSettings,
-    () => DEFAULT_SETTINGS,
-  );
-}
-
-function load(): Transaction[] {
-  if (cache) return cache;
-  try {
-    const raw = localStorage.getItem(KEY);
-    const parsed: Transaction[] = raw ? JSON.parse(raw) : [];
-    const needsLegacyContact = parsed.some((transaction) => transaction.expense_owner === "Terceiros" && !transaction.contact_id);
-    let legacyContactId: string | undefined;
-    if (needsLegacyContact) {
-      const contacts = loadContacts();
-      const legacyContact = contacts.find((contact) => contact.name === "Terceiro não identificado");
-      legacyContactId = legacyContact?.id ?? "legacy-third-party";
-      if (!legacyContact) {
-        contactsCache = [...contacts, { id: legacyContactId, name: "Terceiro não identificado" }];
-        localStorage.setItem(CONTACTS_KEY, JSON.stringify(contactsCache));
-      }
-    }
-    cache = parsed.map((transaction) => {
-      const migratedContactId = transaction.expense_owner === "Terceiros" && !transaction.contact_id && legacyContactId
-        ? legacyContactId
-        : transaction.contact_id;
-      const migratedAccountId = transaction.account_id
-        ?? (transaction.cartao && loadCards().some((card) => card.id === transaction.cartao) ? transaction.cartao : undefined)
-        ?? (transaction.conta === "Crédito" ? cartaoDe(transaction) : undefined)
-        ?? (transaction.conta_bancaria_id && loadBankAccounts().some((account) => account.id === transaction.conta_bancaria_id) ? transaction.conta_bancaria_id : undefined);
-      return {
-        ...transaction,
-        expense_owner: transaction.expense_owner ?? (migratedContactId ? "Terceiros" : "Próprio"),
-        ...(migratedContactId ? { contact_id: migratedContactId } : {}),
-        ...(migratedAccountId ? { account_id: migratedAccountId } : {}),
-      };
-    });
-    if (!raw || parsed.some((transaction) => !transaction.expense_owner || !transaction.account_id) || needsLegacyContact) {
-      localStorage.setItem(KEY, JSON.stringify(cache));
-    }
-  } catch {
-    cache = [];
-  }
-  return cache!;
-}
-
-function save(next: Transaction[]) {
-  cache = next.map((transaction) => ({ ...transaction, expense_owner: transaction.contact_id ? "Terceiros" : "Próprio" }));
-  localStorage.setItem(KEY, JSON.stringify(cache));
-  listeners.forEach((l) => l());
-}
-
-/**
- * Cartões criados na tela de Cartões só existiam no navegador. Como a transação referencia
- * account_id (FOREIGN KEY), o servidor recusava o lançamento e ele ficava só no localStorage.
- * Garante que as contas/cartões usados existam no SQLite antes de gravar.
- */
-async function ensureAccountsOnServer(accountIds: Array<string | null | undefined>) {
-  const ids = [...new Set(accountIds.filter((id): id is string => !!id))];
-  if (!ids.length) return;
-  const known = loadTransactionAccounts();
-  const cards = loadCards();
-  for (const id of ids) {
-    const account = known.find((item) => item.id === id);
-    if (account) {
-      const card = cards.find((c) => c.id === id);
-      await api.createAccount({
-        id,
-        name: account.name,
-        type: account.type,
-        ...(card ? { closing_day: card.fechamento } : {}),
-      }).catch(() => {});
-    }
-  }
-}
-
-export function createInstallmentGroupId() {
-  return `installment-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-/**
- * Computes the reference month (YYYY-MM) for a transaction according to business rules:
- * - Credit Card: if transaction day >= closing_day, advances to next month; otherwise current month.
- *   (Strictly overrides any manual month provided).
- * - Other payment methods: uses the explicit reference month provided, defaulting to transaction date month.
- */
 export function computeTransactionMesReferencia(
   data: string,
   accountType?: TransactionAccountType | string,
@@ -257,133 +388,1133 @@ export function computeTransactionMesReferencia(
   explicitMes?: string,
 ): string {
   if (accountType === "CREDIT_CARD") {
-    const rawDate = (data || "").slice(0, 10);
-    const [y, m, d] = rawDate.split("-").map(Number);
+    const rawDate = (data || hojeLocal()).slice(0, 10);
+    const [, , d] = rawDate.split("-").map(Number);
     const closing = Number(closingDay) || 5;
     return d >= closing ? deslocarMes(rawDate.slice(0, 7), 1) : rawDate.slice(0, 7);
   }
-  return explicitMes || (data ? data.slice(0, 7) : new Date().toISOString().slice(0, 7));
+  return explicitMes || (data ? data.slice(0, 7) : mesAtualLocal());
+}
+
+// ---------------------------------------------------------------------------
+// Loaders / Getters (sync read of in-memory store)
+// ---------------------------------------------------------------------------
+export function loadTransactions(): Transaction[] {
+  return transactionsCache;
+}
+export function loadCards(): Cartao[] {
+  return cardsCache;
+}
+export function loadBankAccounts(): ContaBancaria[] {
+  return bankAccountsCache;
+}
+export function loadCaixinhas(): Caixinha[] {
+  return pocketsCache;
+}
+export function loadContacts(): Contact[] {
+  return contactsCache;
+}
+export function loadFinanceSettings(): FinanceSettings {
+  return settingsCache;
+}
+export function loadTransactionAccounts(): TransactionAccount[] {
+  return transactionAccountsCache;
+}
+export function getApiStatus(): ApiStatus {
+  return apiStatusCache;
+}
+export function listarContasParaLancamento(): ContasParaLancamento {
+  return contasParaLancamentoCache;
+}
+export function getTransactionAccount(id: string): TransactionAccount | undefined {
+  return transactionAccountsCache.find((account) => account.id === id);
+}
+export function tipoDaContaTransacao(id: string | null | undefined): TransactionAccountType | undefined {
+  return id ? getTransactionAccount(id)?.type : undefined;
+}
+
+/** Card id a transaction belongs to (strictly account_id matching a real card; never returns "principal"). */
+export function cartaoDe(t: Transaction, cards: Cartao[] = cardsCache): string | undefined {
+  if (!t.account_id) return undefined;
+  return cards.some((card) => card.id === t.account_id) ? t.account_id : undefined;
+}
+
+export function cartaoSelecionado(t: Transaction, cardId: string, cards: Cartao[] = cardsCache): boolean {
+  if (isTransfer(t)) return false;
+  return cartaoDe(t, cards) === cardId;
+}
+
+// ---------------------------------------------------------------------------
+// React Hooks
+// ---------------------------------------------------------------------------
+export function useTransactions(): Transaction[] {
+  return useSyncExternalStore(subscribe, loadTransactions, () => transactionsCache);
+}
+export function useCards(): Cartao[] {
+  return useSyncExternalStore(subscribe, loadCards, () => cardsCache);
+}
+export function useBankAccounts(): ContaBancaria[] {
+  return useSyncExternalStore(subscribe, loadBankAccounts, () => bankAccountsCache);
+}
+export function useCaixinhas(): Caixinha[] {
+  return useSyncExternalStore(subscribe, loadCaixinhas, () => pocketsCache);
+}
+export function useContacts(): Contact[] {
+  return useSyncExternalStore(subscribe, loadContacts, () => contactsCache);
+}
+export function useSettings(): FinanceSettings {
+  return useSyncExternalStore(subscribe, loadFinanceSettings, () => DEFAULT_SETTINGS);
+}
+export const useFinanceSettings = useSettings;
+
+export function useTransactionAccounts(): TransactionAccount[] {
+  return useSyncExternalStore(subscribe, loadTransactionAccounts, () => transactionAccountsCache);
+}
+export function useContasParaLancamento(): ContasParaLancamento {
+  return useSyncExternalStore(subscribe, listarContasParaLancamento, () => contasParaLancamentoCache);
+}
+export function useApiStatus(): ApiStatus {
+  return useSyncExternalStore(subscribe, getApiStatus, () => apiStatusCache);
+}
+
+// ---------------------------------------------------------------------------
+// One-time legacy localStorage migration (runs only when old keys exist)
+// ---------------------------------------------------------------------------
+function readLegacyJson<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function clearLegacyLocalStorage() {
+  try {
+    Object.values(LEGACY_KEYS).forEach((key) => localStorage.removeItem(key));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function migrateLegacyLocalStorageOnce(
+  serverAccounts: ApiAccount[],
+  serverContacts: Contact[],
+  serverPockets: ApiPocket[],
+  serverSettings: FinanceSettings,
+): Promise<boolean> {
+  if (typeof window === "undefined" || typeof localStorage === "undefined") return false;
+
+  const hasAny = Object.values(LEGACY_KEYS).some((k) => localStorage.getItem(k) !== null);
+  if (!hasAny) return false;
+
+  const legacyCards = readLegacyJson<Cartao[]>(LEGACY_KEYS.cards) ?? [];
+  const legacyBanks = readLegacyJson<ContaBancaria[]>(LEGACY_KEYS.accounts) ?? [];
+  const legacyPockets = readLegacyJson<Caixinha[]>(LEGACY_KEYS.pockets) ?? [];
+  const legacyContacts = readLegacyJson<Contact[]>(LEGACY_KEYS.contacts) ?? [];
+  const legacySettings = readLegacyJson<Partial<FinanceSettings>>(LEGACY_KEYS.settings);
+
+  const accountIds = new Set(serverAccounts.map((a) => a.id));
+  const contactIds = new Set(serverContacts.map((c) => c.id));
+  const pocketIds = new Set(serverPockets.map((p) => p.id));
+
+  let migrated = false;
+
+  // Migrate cards: enrich existing server cards or create missing ones
+  for (const card of legacyCards) {
+    const existing = serverAccounts.find(
+      (a) => a.id === card.id || (a.type === "CREDIT_CARD" && a.name.toLowerCase() === card.nome.trim().toLowerCase()),
+    );
+    if (existing) {
+      if ((existing.credit_limit ?? 0) === 0 && card.limite > 0) {
+        await api.updateAccount(existing.id, {
+          credit_limit: card.limite,
+          due_day: card.vencimento,
+          closing_day: card.fechamento,
+        });
+        migrated = true;
+      }
+    } else if (!accountIds.has(card.id)) {
+      await api.createAccount({
+        id: card.id,
+        name: card.nome.trim(),
+        type: "CREDIT_CARD",
+        closing_day: card.fechamento || 5,
+        due_day: card.vencimento || 12,
+        credit_limit: card.limite || 0,
+      });
+      accountIds.add(card.id);
+      migrated = true;
+    }
+  }
+
+  // Migrate bank accounts
+  for (const bank of legacyBanks) {
+    const existing = serverAccounts.find(
+      (a) => a.id === bank.id || (a.type === "CHECKING_ACCOUNT" && a.name.toLowerCase() === bank.nome.trim().toLowerCase()),
+    );
+    if (existing) {
+      const needsEnrich =
+        (!existing.institution && bank.instituicao) ||
+        ((existing.initial_balance ?? 0) === 0 && bank.saldoInicial !== 0);
+      if (needsEnrich) {
+        await api.updateAccount(existing.id, {
+          institution: bank.instituicao || existing.institution,
+          bank_type: bank.tipo || existing.bank_type,
+          initial_balance: bank.saldoInicial ?? existing.initial_balance,
+        });
+        migrated = true;
+      }
+    } else if (!accountIds.has(bank.id)) {
+      await api.createAccount({
+        id: bank.id,
+        name: bank.nome.trim(),
+        type: "CHECKING_ACCOUNT",
+        institution: bank.instituicao || "",
+        bank_type: bank.tipo || "corrente",
+        initial_balance: bank.saldoInicial || 0,
+      });
+      accountIds.add(bank.id);
+      migrated = true;
+    }
+  }
+
+  // Migrate contacts
+  for (const contact of legacyContacts) {
+    if (!contactIds.has(contact.id)) {
+      const nameMatch = serverContacts.some(
+        (c) => c.name.toLowerCase() === contact.name.trim().toLowerCase(),
+      );
+      if (!nameMatch) {
+        await api.createContact({ id: contact.id, name: contact.name.trim() });
+        contactIds.add(contact.id);
+        migrated = true;
+      }
+    }
+  }
+
+  // Migrate pockets (only when linked account exists on server)
+  for (const pocket of legacyPockets) {
+    if (!pocketIds.has(pocket.id) && accountIds.has(pocket.contaBancariaId)) {
+      await api.createPocket({
+        id: pocket.id,
+        account_id: pocket.contaBancariaId,
+        name: pocket.nome.trim(),
+        balance: Number(pocket.saldo) || 0,
+      });
+      pocketIds.add(pocket.id);
+      migrated = true;
+    }
+  }
+
+  // Migrate monthly spending limit if server is still at default
+  const localLimit = Number(legacySettings?.monthly_spending_limit);
+  if (
+    Number.isFinite(localLimit) &&
+    localLimit > 0 &&
+    serverSettings.monthly_spending_limit === DEFAULT_SETTINGS.monthly_spending_limit &&
+    localLimit !== DEFAULT_SETTINGS.monthly_spending_limit
+  ) {
+    await api.updateSettings({ monthly_spending_limit: localLimit });
+    migrated = true;
+  }
+
+  // Remove all legacy keys once migrated
+  clearLegacyLocalStorage();
+  return migrated;
+}
+
+// ---------------------------------------------------------------------------
+// Hydration & Sync
+// ---------------------------------------------------------------------------
+export async function reloadFromServer(): Promise<boolean> {
+  try {
+    const [apiAccounts, apiContacts, apiPockets, apiSettings, apiTxs] = await Promise.all([
+      api.getAccounts(),
+      api.getContacts(),
+      api.getPockets(),
+      api.getSettings(),
+      api.getTransactions(),
+    ]);
+
+    applyApiAccounts(apiAccounts);
+    contactsCache = apiContacts.map((c) => ({ id: c.id, name: c.name }));
+    pocketsCache = apiPockets.map(mapApiPocket);
+    settingsCache = {
+      monthly_spending_limit:
+        Number.isFinite(Number(apiSettings.monthly_spending_limit)) && Number(apiSettings.monthly_spending_limit) > 0
+          ? Number(apiSettings.monthly_spending_limit)
+          : DEFAULT_SETTINGS.monthly_spending_limit,
+    };
+    transactionsCache = apiTxs.map(mapApiTransaction);
+
+    setApiStatus({ loaded: true, online: true });
+    return true;
+  } catch (err) {
+    setApiStatus({ loaded: true });
+    recordError(err, "Não foi possível conectar ao servidor local (SQLite).");
+    return false;
+  }
+}
+
+export async function initFinanceApiSync(): Promise<void> {
+  if (syncInFlight) return syncInFlight;
+
+  syncInFlight = (async () => {
+    try {
+      const [apiAccounts, apiContacts, apiPockets, apiSettings, apiTxs] = await Promise.all([
+        api.getAccounts(),
+        api.getContacts(),
+        api.getPockets(),
+        api.getSettings(),
+        api.getTransactions(),
+      ]);
+
+      const normalizedSettings: FinanceSettings = {
+        monthly_spending_limit:
+          Number.isFinite(Number(apiSettings.monthly_spending_limit)) && Number(apiSettings.monthly_spending_limit) > 0
+            ? Number(apiSettings.monthly_spending_limit)
+            : DEFAULT_SETTINGS.monthly_spending_limit,
+      };
+
+      const migrated = await migrateLegacyLocalStorageOnce(
+        apiAccounts,
+        apiContacts,
+        apiPockets,
+        normalizedSettings,
+      );
+
+      if (migrated) {
+        await reloadFromServer();
+      } else {
+        applyApiAccounts(apiAccounts);
+        contactsCache = apiContacts.map((c) => ({ id: c.id, name: c.name }));
+        pocketsCache = apiPockets.map(mapApiPocket);
+        settingsCache = normalizedSettings;
+        transactionsCache = apiTxs.map(mapApiTransaction);
+        setApiStatus({ loaded: true, online: true });
+      }
+
+      // Process recurring subscriptions on server (single source of truth, no local clone race)
+      const recur = await api.processRecurring().catch(() => null);
+      if (recur && Array.isArray(recur.items) && recur.items.length > 0) {
+        const refreshedTxs = await api.getTransactions();
+        transactionsCache = refreshedTxs.map(mapApiTransaction);
+        notify();
+      }
+    } catch (err) {
+      setApiStatus({ loaded: true });
+      recordError(err, "Não foi possível conectar ao servidor local (SQLite).");
+    } finally {
+      syncInFlight = null;
+    }
+  })();
+
+  return syncInFlight;
+}
+
+export async function processarRecorrencias(targetDate?: string): Promise<number> {
+  try {
+    const res = await api.processRecurring(targetDate);
+    if (res.processedCount > 0) {
+      const refreshed = await api.getTransactions();
+      transactionsCache = refreshed.map(mapApiTransaction);
+      notify();
+    }
+    return res.processedCount;
+  } catch (err) {
+    recordError(err, "Falha ao processar recorrências.");
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transactions CRUD
+// ---------------------------------------------------------------------------
+export interface AddTransactionOptions {
+  parcelas?: number;
+  parcelaInicial?: number;
 }
 
 export function addTransaction(
-  t: Omit<Transaction, "id">,
-  parcelas = 1,
-  options: { parcelaInicial?: number; valorUnitario?: boolean } = {},
-) {
-  // Resilient account & card resolution
-  const cardId = t.account_id
-    ?? (t.cartao && loadCards().some((c) => c.id === t.cartao) ? t.cartao : undefined)
-    ?? (t.conta === "Crédito" ? cartaoDe(t) : undefined);
-  const accountId = t.account_id
-    ?? cardId
-    ?? (t.conta_bancaria_id && loadBankAccounts().some((b) => b.id === t.conta_bancaria_id) ? t.conta_bancaria_id : undefined)
-    ?? null;
-  const selectedAccount = accountId ? getTransactionAccount(accountId) : undefined;
-  const isCreditCard = selectedAccount?.type === "CREDIT_CARD" || t.conta === "Crédito" || Boolean(t.cartao);
+  t: NewTransactionInput,
+  parcelasOrOpts: number | AddTransactionOptions = 1,
+  legacyOptions: { parcelaInicial?: number; valorUnitario?: boolean } = {},
+): Promise<boolean> {
+  const opts: AddTransactionOptions =
+    typeof parcelasOrOpts === "number"
+      ? { parcelas: parcelasOrOpts, parcelaInicial: legacyOptions.parcelaInicial }
+      : parcelasOrOpts;
 
-  const card = isCreditCard
-    ? (loadCards().find((c) => c.id === (selectedAccount?.id || cardId) || (selectedAccount?.name && c.nome.toLowerCase() === selectedAccount.name.toLowerCase())) ?? loadCards()[0])
-    : undefined;
+  const parcelas = Math.max(1, Math.floor(opts.parcelas ?? 1));
+  const parcelaInicial = Math.max(1, Math.floor(opts.parcelaInicial ?? 1));
+
+  const accountId = t.account_id ?? null;
+  const selectedAccount = accountId ? getTransactionAccount(accountId) : undefined;
+  const isCreditCard = t.tipo !== "transferencia" && selectedAccount?.type === "CREDIT_CARD";
+  const card = isCreditCard ? cardsCache.find((c) => c.id === accountId) : undefined;
   const closingDay = selectedAccount?.closing_day ?? card?.fechamento ?? 5;
 
-  // Strict enforcement: credit cards always use invoice rule; other methods use explicit mesReferencia
   const computedMes = computeTransactionMesReferencia(
     t.data,
-    isCreditCard ? "CREDIT_CARD" : selectedAccount?.type,
+    t.tipo === "transferencia" ? "CHECKING_ACCOUNT" : selectedAccount?.type,
     closingDay,
     t.mesReferencia,
   );
 
+  const paymentMethod = t.payment_method ?? t.conta ?? (isCreditCard ? "Crédito" : null);
   const isAssinatura = t.categoria === "Assinatura / Fixo";
-  const isRecurring = isAssinatura
-    ? (t.is_recurring !== undefined ? t.is_recurring : true)
-    : undefined;
+  const isRecurring = isAssinatura ? (t.is_recurring ?? true) : t.is_recurring;
 
-  const normalized = {
-    ...t,
+  const baseTx: Omit<Transaction, "id"> = {
+    tipo: t.tipo,
+    valor: Number(t.valor),
+    descricao: t.descricao,
+    categoria: t.tipo === "transferencia" ? CATEGORIA_TRANSFERENCIA : t.categoria,
+    data: t.data,
     mesReferencia: computedMes,
     account_id: accountId,
+    destination_account_id: t.tipo === "transferencia" ? (t.destination_account_id ?? null) : null,
+    payment_method: paymentMethod,
+    conta: paymentMethod ?? undefined,
+    contact_id: t.tipo === "transferencia" ? null : (t.contact_id ?? null),
+    expense_owner: t.tipo !== "transferencia" && t.contact_id ? "Terceiros" : "Próprio",
     is_paid: t.is_paid ?? false,
-    ...(isCreditCard ? { cartao: card?.id ?? cardId ?? selectedAccount?.id, conta: "Crédito" } : {}),
-    ...(selectedAccount?.type === "CHECKING_ACCOUNT" && accountId ? { conta_bancaria_id: accountId } : {}),
-    expense_owner: t.contact_id ? "Terceiros" as const : "Próprio" as const,
     ...(isRecurring !== undefined ? { is_recurring: isRecurring } : {}),
+    ...(t.asset_value !== undefined ? { asset_value: t.asset_value } : {}),
+    ...(t.installment_group_id ? { installment_group_id: t.installment_group_id } : {}),
   };
-  const groupId = parcelas > 1 ? (normalized.installment_group_id ?? createInstallmentGroupId()) : normalized.installment_group_id;
-  const installmentData = groupId ? { ...normalized, installment_group_id: groupId } : normalized;
-  const generated = parcelas > 1
-    ? gerarParcelasUnitarias(installmentData, options.parcelaInicial ?? 1, parcelas)
-    : gerarParcelas(installmentData, parcelas);
-  const rows = generated.map((r) => ({ ...r, id: Math.random().toString(36).slice(2) }));
-  save([...rows, ...load()]);
-  if (typeof window !== "undefined") {
-    ensureAccountsOnServer(rows.map((row) => row.account_id))
-      .then(() => api.createTransactions(rows))
-      .then((serverTxs) => {
-        if (serverTxs) {
-          const list = Array.isArray(serverTxs) ? serverTxs : [serverTxs];
-          const serverMap = new Map(list.map((tx: any) => [tx.id, tx]));
-          const current = load();
-          const reconciled = current.map((localTx) => {
-            const fromServer = serverMap.get(localTx.id);
-            return fromServer ? { ...localTx, ...fromServer } : localTx;
-          });
-          save(reconciled);
+
+  const generated =
+    t.tipo !== "transferencia" && parcelas > 1
+      ? gerarParcelasUnitarias(baseTx, parcelaInicial, parcelas)
+      : [baseTx];
+
+  const rows: Transaction[] = generated.map((r) => ({ ...r, id: genId() }));
+  const snapshot = transactionsCache;
+  transactionsCache = [...rows, ...transactionsCache];
+  notify();
+
+  return runMutation(
+    async () => {
+      const serverTxs = await api.createTransactions(rows.map(toApiTxPayload));
+      const list = (Array.isArray(serverTxs) ? serverTxs : [serverTxs]).map(mapApiTransaction);
+      const serverMap = new Map(list.map((tx) => [tx.id, tx]));
+      transactionsCache = transactionsCache.map((localTx) => serverMap.get(localTx.id) ?? localTx);
+      notify();
+    },
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao salvar lançamento no servidor.",
+  );
+}
+
+export function addTransfer(input: {
+  valor: number;
+  data: string;
+  origemId: string;
+  destinoId: string;
+  descricao?: string;
+}): Promise<boolean> {
+  const origem = bankAccountsCache.find((b) => b.id === input.origemId);
+  const destino = bankAccountsCache.find((b) => b.id === input.destinoId);
+  if (!origem || !destino || input.origemId === input.destinoId || !(input.valor > 0)) {
+    recordError(new Error("Transferência inválida: selecione duas contas bancárias distintas e um valor maior que zero."), "Transferência inválida.");
+    return Promise.resolve(false);
+  }
+  return addTransaction({
+    tipo: "transferencia",
+    valor: Number(input.valor),
+    data: input.data,
+    descricao: input.descricao?.trim() || `Transferência ${origem.nome} → ${destino.nome}`,
+    categoria: CATEGORIA_TRANSFERENCIA,
+    account_id: input.origemId,
+    destination_account_id: input.destinoId,
+    payment_method: "Transferência",
+    is_paid: true,
+  });
+}
+
+export function updateTransaction(
+  id: string,
+  patch: TransactionPatch,
+  opts: { applyToGroup?: boolean } = {},
+): Promise<boolean> {
+  const target = transactionsCache.find((t) => t.id === id);
+  if (!target) return Promise.resolve(false);
+
+  const snapshot = transactionsCache;
+  const applyGroup = Boolean(opts.applyToGroup && target.installment_group_id);
+  const groupId = target.installment_group_id;
+
+  const sharedPatch: TransactionPatch = {};
+  if (patch.valor !== undefined) sharedPatch.valor = patch.valor;
+  if (patch.descricao !== undefined) sharedPatch.descricao = patch.descricao;
+  if (patch.categoria !== undefined) sharedPatch.categoria = patch.categoria;
+  if (patch.account_id !== undefined) sharedPatch.account_id = patch.account_id;
+  if (patch.payment_method !== undefined || patch.conta !== undefined) {
+    const pm = patch.payment_method !== undefined ? patch.payment_method : (patch.conta ?? null);
+    sharedPatch.payment_method = pm;
+    sharedPatch.conta = pm ?? undefined;
+  }
+  if (patch.contact_id !== undefined) sharedPatch.contact_id = patch.contact_id;
+  if (patch.asset_value !== undefined) sharedPatch.asset_value = patch.asset_value;
+  if (patch.is_recurring !== undefined) sharedPatch.is_recurring = patch.is_recurring;
+
+  const applyOne = (t: Transaction, p: TransactionPatch): Transaction => {
+    const next: Transaction = { ...t, ...p };
+    if (p.payment_method !== undefined) next.conta = p.payment_method ?? undefined;
+    if (p.conta !== undefined && p.payment_method === undefined) next.payment_method = p.conta ?? null;
+    if (next.tipo === "transferencia") next.contact_id = null;
+    next.expense_owner = next.tipo !== "transferencia" && next.contact_id ? "Terceiros" : "Próprio";
+    if (p.data !== undefined || p.account_id !== undefined || p.mesReferencia !== undefined) {
+      const acc = next.account_id ? getTransactionAccount(next.account_id) : undefined;
+      next.mesReferencia = computeTransactionMesReferencia(
+        next.data,
+        next.tipo === "transferencia" ? "CHECKING_ACCOUNT" : acc?.type,
+        acc?.closing_day ?? 5,
+        p.mesReferencia ?? next.mesReferencia,
+      );
+    }
+    return next;
+  };
+
+  transactionsCache = transactionsCache.map((t) => {
+    if (t.id === id) return applyOne(t, patch);
+    if (applyGroup && t.installment_group_id === groupId) return applyOne(t, sharedPatch);
+    return t;
+  });
+  notify();
+
+  return runMutation(
+    async () => {
+      if (applyGroup && groupId) {
+        const groupPayload: Record<string, unknown> = {};
+        if (sharedPatch.descricao !== undefined) groupPayload.description = sharedPatch.descricao;
+        if (sharedPatch.valor !== undefined) groupPayload.amount = sharedPatch.valor;
+        if (sharedPatch.categoria !== undefined) groupPayload.category = sharedPatch.categoria;
+        if (sharedPatch.account_id !== undefined) groupPayload.account_id = sharedPatch.account_id;
+        if (sharedPatch.payment_method !== undefined) groupPayload.payment_method = sharedPatch.payment_method;
+        if (sharedPatch.contact_id !== undefined) groupPayload.contact_id = sharedPatch.contact_id;
+        if (sharedPatch.asset_value !== undefined) groupPayload.asset_value = sharedPatch.asset_value;
+        if (sharedPatch.is_recurring !== undefined) groupPayload.is_recurring = sharedPatch.is_recurring;
+
+        if (Object.keys(groupPayload).length > 0) {
+          const updatedGroup = await api.updateTransactionGroup(groupId, groupPayload);
+          const map = new Map(updatedGroup.map(mapApiTransaction).map((tx) => [tx.id, tx]));
+          transactionsCache = transactionsCache.map((tx) => map.get(tx.id) ?? tx);
         }
-        listeners.forEach((l) => l());
-      })
-      .catch((err) => console.warn("Failed to sync to SQLite:", err));
+
+        const singlePayload: Record<string, unknown> = {};
+        if (patch.data !== undefined) singlePayload.date = patch.data;
+        if (patch.mesReferencia !== undefined) singlePayload.mesReferencia = patch.mesReferencia;
+        if (patch.is_paid !== undefined) singlePayload.is_paid = patch.is_paid;
+        if (Object.keys(singlePayload).length > 0) {
+          const updatedSingle = mapApiTransaction(await api.updateTransaction(id, singlePayload));
+          transactionsCache = transactionsCache.map((tx) => (tx.id === id ? updatedSingle : tx));
+        }
+        notify();
+      } else {
+        const payload: Record<string, unknown> = {};
+        if (patch.tipo !== undefined) payload.type = patch.tipo;
+        if (patch.valor !== undefined) payload.amount = patch.valor;
+        if (patch.descricao !== undefined) payload.description = patch.descricao;
+        if (patch.categoria !== undefined) payload.category = patch.categoria;
+        if (patch.data !== undefined) payload.date = patch.data;
+        if (patch.mesReferencia !== undefined) payload.mesReferencia = patch.mesReferencia;
+        if (patch.account_id !== undefined) payload.account_id = patch.account_id;
+        if (patch.destination_account_id !== undefined) payload.destination_account_id = patch.destination_account_id;
+        if (patch.payment_method !== undefined || patch.conta !== undefined) {
+          payload.payment_method = patch.payment_method !== undefined ? patch.payment_method : (patch.conta ?? null);
+        }
+        if (patch.contact_id !== undefined) payload.contact_id = patch.contact_id;
+        if (patch.is_paid !== undefined) payload.is_paid = patch.is_paid;
+        if (patch.is_recurring !== undefined) payload.is_recurring = patch.is_recurring;
+        if (patch.asset_value !== undefined) payload.asset_value = patch.asset_value;
+
+        const updated = mapApiTransaction(await api.updateTransaction(id, payload));
+        transactionsCache = transactionsCache.map((tx) => (tx.id === id ? updated : tx));
+        notify();
+      }
+    },
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao atualizar lançamento no servidor.",
+  );
+}
+
+export function updateTransactionsByInstallmentGroupId(
+  installmentGroupId: string,
+  patch: TransactionPatch,
+): Promise<boolean> {
+  const snapshot = transactionsCache;
+  transactionsCache = transactionsCache.map((t) =>
+    t.installment_group_id === installmentGroupId ? { ...t, ...patch } : t,
+  );
+  notify();
+
+  const payload: Record<string, unknown> = {};
+  if (patch.descricao !== undefined) payload.description = patch.descricao;
+  if (patch.valor !== undefined) payload.amount = patch.valor;
+  if (patch.categoria !== undefined) payload.category = patch.categoria;
+  if (patch.account_id !== undefined) payload.account_id = patch.account_id;
+  if (patch.payment_method !== undefined || patch.conta !== undefined) {
+    payload.payment_method = patch.payment_method !== undefined ? patch.payment_method : (patch.conta ?? null);
   }
+  if (patch.contact_id !== undefined) payload.contact_id = patch.contact_id;
+  if (patch.asset_value !== undefined) payload.asset_value = patch.asset_value;
+  if (patch.is_recurring !== undefined) payload.is_recurring = patch.is_recurring;
+
+  return runMutation(
+    async () => {
+      const rows = await api.updateTransactionGroup(installmentGroupId, payload);
+      const map = new Map(rows.map(mapApiTransaction).map((tx) => [tx.id, tx]));
+      transactionsCache = transactionsCache.map((tx) => map.get(tx.id) ?? tx);
+      notify();
+    },
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao atualizar parcelas no servidor.",
+  );
 }
 
-export function loadContacts(): Contact[] {
-  if (contactsCache) return contactsCache;
-  try {
-    const raw = localStorage.getItem(CONTACTS_KEY);
-    contactsCache = raw ? JSON.parse(raw) : [];
-    if (!raw) localStorage.setItem(CONTACTS_KEY, JSON.stringify(contactsCache));
-  } catch {
-    contactsCache = [];
-  }
-  return contactsCache!;
+export function deleteTransaction(id: string): Promise<boolean> {
+  const snapshot = transactionsCache;
+  transactionsCache = transactionsCache.filter((t) => t.id !== id);
+  notify();
+
+  return runMutation(
+    () => api.deleteTransaction(id),
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao excluir lançamento no servidor.",
+  );
+}
+export const removeTransaction = deleteTransaction;
+
+export function removeTransactionsByInstallmentGroupId(installmentGroupId: string): Promise<boolean> {
+  const snapshot = transactionsCache;
+  transactionsCache = transactionsCache.filter((t) => t.installment_group_id !== installmentGroupId);
+  notify();
+
+  return runMutation(
+    () => api.deleteTransactionGroup(installmentGroupId),
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao excluir grupo de parcelas no servidor.",
+  );
 }
 
-function saveContacts(next: Contact[]) {
-  contactsCache = next;
-  localStorage.setItem(CONTACTS_KEY, JSON.stringify(next));
-  listeners.forEach((listener) => listener());
+export function toggleTransactionPaid(id: string): boolean {
+  const tx = transactionsCache.find((t) => t.id === id);
+  if (!tx) return false;
+  const next = !tx.is_paid;
+  void updateTransaction(id, { is_paid: next });
+  return next;
 }
 
+export function setTransactionPaid(id: string, isPaid: boolean) {
+  void updateTransaction(id, { is_paid: isPaid });
+}
+
+export function redatarPlano(ids: string[], primeiraData: string) {
+  const rows = transactionsCache
+    .filter((t) => ids.includes(t.id))
+    .sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0) || a.data.localeCompare(b.data));
+  if (!rows.length || !/^\d{4}-\d{2}-\d{2}$/.test(primeiraData)) return;
+
+  const snapshot = transactionsCache;
+  const novaData = new Map(rows.map((t, i) => [t.id, addMonths(primeiraData, i)]));
+  transactionsCache = transactionsCache.map((t) =>
+    novaData.has(t.id)
+      ? { ...t, data: novaData.get(t.id)!, mesReferencia: novaData.get(t.id)!.slice(0, 7) }
+      : t,
+  );
+  notify();
+
+  void runMutation(
+    async () => {
+      await Promise.all(
+        [...novaData].map(([id, data]) =>
+          api.updateTransaction(id, { date: data, mesReferencia: data.slice(0, 7) }),
+        ),
+      );
+    },
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao redatar parcelas no servidor.",
+  );
+}
+
+export function anteciparParcelas(
+  groupId: string,
+  count: number,
+  valor: number,
+  hoje: Date = new Date(),
+): Promise<boolean> {
+  const rows = transactionsCache
+    .filter((t) => t.installment_group_id === groupId)
+    .sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0) || a.data.localeCompare(b.data));
+  if (!rows.length) return Promise.resolve(false);
+
+  const targetCount = Math.max(0, Math.min(Math.round(count), rows.length));
+  if (!targetCount) return Promise.resolve(true);
+
+  const snapshot = transactionsCache;
+  const targetIds = new Set(rows.slice(-targetCount).map((t) => t.id));
+  const targetDate = hojeLocal(hoje);
+  const newValor = Number.isFinite(valor) ? valor : undefined;
+
+  transactionsCache = transactionsCache.map((t) => {
+    if (!targetIds.has(t.id)) return t;
+    const acc = t.account_id ? getTransactionAccount(t.account_id) : undefined;
+    return {
+      ...t,
+      data: targetDate,
+      mesReferencia: computeTransactionMesReferencia(targetDate, acc?.type, acc?.closing_day ?? 5),
+      valor: newValor ?? t.valor,
+    };
+  });
+  notify();
+
+  return runMutation(
+    async () => {
+      const updated = await api.advanceTransactionGroup(groupId, {
+        count: targetCount,
+        amount: newValor ?? rows[0].valor,
+        date: targetDate,
+      });
+      const map = new Map(updated.map(mapApiTransaction).map((tx) => [tx.id, tx]));
+      transactionsCache = transactionsCache.map((tx) => map.get(tx.id) ?? tx);
+      notify();
+    },
+    () => {
+      transactionsCache = snapshot;
+      notify();
+    },
+    "Falha ao antecipar parcelas no servidor.",
+  );
+}
+
+export function cancelarRenovacaoAssinatura(idOrTxOrDesc: string | Transaction): boolean {
+  const target =
+    typeof idOrTxOrDesc === "string"
+      ? transactionsCache.find((t) => t.id === idOrTxOrDesc) ??
+        transactionsCache.find(
+          (t) =>
+            t.categoria === "Assinatura / Fixo" &&
+            t.descricao.trim().toLowerCase() === idOrTxOrDesc.trim().toLowerCase(),
+        )
+      : idOrTxOrDesc;
+  if (!target) return false;
+  const targetDesc = target.descricao.trim().toLowerCase();
+  const matches = transactionsCache
+    .filter((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === targetDesc)
+    .sort((a, b) => b.data.localeCompare(a.data));
+  const latest = matches[0] ?? target;
+  void updateTransaction(latest.id, { is_recurring: false });
+  return true;
+}
+
+export function reativarRenovacaoAssinatura(idOrTxOrDesc: string | Transaction): boolean {
+  const target =
+    typeof idOrTxOrDesc === "string"
+      ? transactionsCache.find((t) => t.id === idOrTxOrDesc) ??
+        transactionsCache.find(
+          (t) =>
+            t.categoria === "Assinatura / Fixo" &&
+            t.descricao.trim().toLowerCase() === idOrTxOrDesc.trim().toLowerCase(),
+        )
+      : idOrTxOrDesc;
+  if (!target) return false;
+  const targetDesc = target.descricao.trim().toLowerCase();
+  const matches = transactionsCache
+    .filter((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === targetDesc)
+    .sort((a, b) => b.data.localeCompare(a.data));
+  const latest = matches[0] ?? target;
+  void updateTransaction(latest.id, { is_recurring: true });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Contacts CRUD
+// ---------------------------------------------------------------------------
 export function upsertContact(name: string, id?: string): string {
   const normalizedName = name.trim().replace(/\s+/g, " ");
-  const contacts = loadContacts();
-  const duplicate = contacts.find((contact) => contact.name.toLocaleLowerCase("pt-BR") === normalizedName.toLocaleLowerCase("pt-BR"));
+  const duplicate = contactsCache.find(
+    (c) => c.name.toLocaleLowerCase("pt-BR") === normalizedName.toLocaleLowerCase("pt-BR"),
+  );
   if (duplicate && duplicate.id !== id) return duplicate.id;
-  const targetId = id ?? Math.random().toString(36).slice(2);
-  if (id && contacts.some((contact) => contact.id === id)) {
-    saveContacts(contacts.map((contact) => contact.id === id ? { ...contact, name: normalizedName } : contact));
-    if (typeof window !== "undefined") {
-      api.updateContact(id, { name: normalizedName }).catch(() => {});
-    }
+
+  const snapshot = contactsCache;
+  if (id && contactsCache.some((c) => c.id === id)) {
+    contactsCache = contactsCache.map((c) => (c.id === id ? { ...c, name: normalizedName } : c));
+    notify();
+    void runMutation(
+      () => api.updateContact(id, { name: normalizedName }),
+      () => {
+        contactsCache = snapshot;
+        notify();
+      },
+      "Falha ao atualizar contato.",
+    );
     return id;
   }
-  saveContacts([...contacts, { id: targetId, name: normalizedName }]);
-  if (typeof window !== "undefined") {
-    api.createContact({ id: targetId, name: normalizedName }).catch(() => {});
-  }
+
+  const targetId = id ?? genId();
+  contactsCache = [...contactsCache, { id: targetId, name: normalizedName }];
+  notify();
+  void runMutation(
+    () => api.createContact({ id: targetId, name: normalizedName }),
+    () => {
+      contactsCache = snapshot;
+      notify();
+    },
+    "Falha ao criar contato.",
+  );
   return targetId;
 }
 
 export function deleteContact(id: string): boolean {
-  if (load().some((transaction) => transaction.contact_id === id)) return false;
-  saveContacts(loadContacts().filter((contact) => contact.id !== id));
-  if (typeof window !== "undefined") {
-    api.deleteContact(id).catch(() => {});
-  }
+  if (transactionsCache.some((t) => t.contact_id === id)) return false;
+  const snapshot = contactsCache;
+  contactsCache = contactsCache.filter((c) => c.id !== id);
+  notify();
+  void runMutation(
+    () => api.deleteContact(id),
+    () => {
+      contactsCache = snapshot;
+      notify();
+    },
+    "Falha ao excluir contato.",
+  );
   return true;
 }
 
-export function totalAReceberGeral(contacts?: Contact[] | Contact | null, transactions: Transaction[] = load()): number {
+// ---------------------------------------------------------------------------
+// Cards CRUD
+// ---------------------------------------------------------------------------
+export function upsertCard(c: Omit<Cartao, "id"> & { id?: string }): string {
+  const snapshot = cardsCache;
+  const isEdit = Boolean(c.id && cardsCache.some((x) => x.id === c.id));
+  const id = c.id ?? genId();
+  const nextCard: Cartao = {
+    id,
+    nome: c.nome.trim(),
+    limite: Number(c.limite) || 0,
+    fechamento: Number(c.fechamento) || 5,
+    vencimento: Number(c.vencimento) || 12,
+  };
+
+  cardsCache = isEdit
+    ? cardsCache.map((x) => (x.id === id ? nextCard : x))
+    : [...cardsCache, nextCard];
+  rebuildAccountDerivations();
+  notify();
+
+  void runMutation(
+    async () => {
+      if (isEdit) {
+        await api.updateAccount(id, {
+          name: nextCard.nome,
+          type: "CREDIT_CARD",
+          closing_day: nextCard.fechamento,
+          due_day: nextCard.vencimento,
+          credit_limit: nextCard.limite,
+        });
+      } else {
+        await api.createAccount({
+          id,
+          name: nextCard.nome,
+          type: "CREDIT_CARD",
+          closing_day: nextCard.fechamento,
+          due_day: nextCard.vencimento,
+          credit_limit: nextCard.limite,
+        });
+      }
+    },
+    () => {
+      cardsCache = snapshot;
+      rebuildAccountDerivations();
+      notify();
+    },
+    "Falha ao salvar cartão no servidor.",
+  );
+
+  return id;
+}
+
+export function deleteCard(id: string): boolean {
+  if (transactionsCache.some((t) => t.account_id === id || t.destination_account_id === id)) {
+    return false;
+  }
+  const snapshot = cardsCache;
+  cardsCache = cardsCache.filter((c) => c.id !== id);
+  rebuildAccountDerivations();
+  notify();
+  void runMutation(
+    () => api.deleteAccount(id),
+    () => {
+      cardsCache = snapshot;
+      rebuildAccountDerivations();
+      notify();
+    },
+    "Falha ao excluir cartão no servidor.",
+  );
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Bank Accounts CRUD
+// ---------------------------------------------------------------------------
+export function upsertBankAccount(account: Omit<ContaBancaria, "id"> & { id?: string }): string {
+  const snapshot = bankAccountsCache;
+  const isEdit = Boolean(account.id && bankAccountsCache.some((x) => x.id === account.id));
+  const id = account.id ?? genId();
+  const nextAccount: ContaBancaria = {
+    id,
+    nome: account.nome.trim(),
+    instituicao: account.instituicao?.trim() ?? "",
+    tipo: account.tipo || "corrente",
+    saldoInicial: Number(account.saldoInicial) || 0,
+  };
+
+  bankAccountsCache = isEdit
+    ? bankAccountsCache.map((x) => (x.id === id ? nextAccount : x))
+    : [...bankAccountsCache, nextAccount];
+  rebuildAccountDerivations();
+  notify();
+
+  void runMutation(
+    async () => {
+      if (isEdit) {
+        await api.updateAccount(id, {
+          name: nextAccount.nome,
+          type: "CHECKING_ACCOUNT",
+          institution: nextAccount.instituicao,
+          bank_type: nextAccount.tipo,
+          initial_balance: nextAccount.saldoInicial,
+        });
+      } else {
+        await api.createAccount({
+          id,
+          name: nextAccount.nome,
+          type: "CHECKING_ACCOUNT",
+          institution: nextAccount.instituicao,
+          bank_type: nextAccount.tipo,
+          initial_balance: nextAccount.saldoInicial,
+        });
+      }
+    },
+    () => {
+      bankAccountsCache = snapshot;
+      rebuildAccountDerivations();
+      notify();
+    },
+    "Falha ao salvar conta bancária no servidor.",
+  );
+
+  return id;
+}
+
+export function deleteBankAccount(id: string): boolean {
+  if (
+    transactionsCache.some((t) => t.account_id === id || t.destination_account_id === id) ||
+    pocketsCache.some((p) => p.contaBancariaId === id)
+  ) {
+    return false;
+  }
+  const snapshot = bankAccountsCache;
+  bankAccountsCache = bankAccountsCache.filter((b) => b.id !== id);
+  rebuildAccountDerivations();
+  notify();
+  void runMutation(
+    () => api.deleteAccount(id),
+    () => {
+      bankAccountsCache = snapshot;
+      rebuildAccountDerivations();
+      notify();
+    },
+    "Falha ao excluir conta bancária no servidor.",
+  );
+  return true;
+}
+
+/** Matches strictly by (type + name) so a bank account and a card with the same name never collide. */
+export function upsertTransactionAccount(name: string, type: TransactionAccountType): string | null {
+  const normalizedName = name.trim().replace(/\s+/g, " ");
+  if (!normalizedName) return null;
+  const match = transactionAccountsCache.find(
+    (account) => account.type === type && account.name.toLowerCase() === normalizedName.toLowerCase(),
+  );
+  if (match) return match.id;
+
+  if (type === "CREDIT_CARD") {
+    return upsertCard({ nome: normalizedName, limite: 5000, fechamento: 5, vencimento: 12 });
+  }
+  return upsertBankAccount({ nome: normalizedName, instituicao: normalizedName, tipo: "corrente", saldoInicial: 0 });
+}
+
+// ---------------------------------------------------------------------------
+// Caixinhas (Pockets) CRUD
+// ---------------------------------------------------------------------------
+export function upsertCaixinha(pocket: Omit<Caixinha, "id"> & { id?: string }): string {
+  const snapshot = pocketsCache;
+  const isEdit = Boolean(pocket.id && pocketsCache.some((p) => p.id === pocket.id));
+  const id = pocket.id ?? genId();
+  const nextPocket: Caixinha = {
+    id,
+    contaBancariaId: pocket.contaBancariaId,
+    nome: pocket.nome.trim(),
+    saldo: Number(pocket.saldo) || 0,
+  };
+
+  pocketsCache = isEdit
+    ? pocketsCache.map((p) => (p.id === id ? nextPocket : p))
+    : [...pocketsCache, nextPocket];
+  notify();
+
+  void runMutation(
+    async () => {
+      if (isEdit) {
+        await api.updatePocket(id, {
+          account_id: nextPocket.contaBancariaId,
+          name: nextPocket.nome,
+          balance: nextPocket.saldo,
+        });
+      } else {
+        await api.createPocket({
+          id,
+          account_id: nextPocket.contaBancariaId,
+          name: nextPocket.nome,
+          balance: nextPocket.saldo,
+        });
+      }
+    },
+    () => {
+      pocketsCache = snapshot;
+      notify();
+    },
+    "Falha ao salvar caixinha no servidor.",
+  );
+
+  return id;
+}
+
+export function deleteCaixinha(id: string): void {
+  const snapshot = pocketsCache;
+  pocketsCache = pocketsCache.filter((p) => p.id !== id);
+  notify();
+  void runMutation(
+    () => api.deletePocket(id),
+    () => {
+      pocketsCache = snapshot;
+      notify();
+    },
+    "Falha ao excluir caixinha no servidor.",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+export function updateSettings(patch: Partial<FinanceSettings>): Promise<boolean> {
+  const snapshot = settingsCache;
+  const next: FinanceSettings = { ...settingsCache, ...patch };
+  if (next.monthly_spending_limit !== undefined && (!Number.isFinite(next.monthly_spending_limit) || next.monthly_spending_limit <= 0)) {
+    return Promise.resolve(false);
+  }
+  settingsCache = next;
+  notify();
+  return runMutation(
+    () => api.updateSettings(patch),
+    () => {
+      settingsCache = snapshot;
+      notify();
+    },
+    "Falha ao salvar configurações no servidor.",
+  );
+}
+
+export function updateMonthlySpendingLimit(limit: number): boolean {
+  if (!Number.isFinite(limit) || limit <= 0) return false;
+  void updateSettings({ monthly_spending_limit: limit });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pure financial calculations
+// ---------------------------------------------------------------------------
+export const brl = (v: number) => v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+
+/**
+ * Saldo realizado da conta bancária:
+ * saldoInicial + receitas - despesas - transferências saindo + transferências entrando
+ * Considera apenas lançamentos com data <= hoje (data local).
+ */
+export function saldoDaConta(
+  account: ContaBancaria,
+  transactions: Transaction[],
+  hoje: string = hojeLocal(),
+): number {
+  let balance = Number(account.saldoInicial) || 0;
+  for (const t of transactions) {
+    if (t.data > hoje) continue;
+    if (t.tipo === "transferencia") {
+      if (t.account_id === account.id) balance -= Number(t.valor);
+      if (t.destination_account_id === account.id) balance += Number(t.valor);
+    } else if (t.account_id === account.id) {
+      if (t.tipo === "receita") balance += Number(t.valor);
+      else balance -= Number(t.valor);
+    }
+  }
+  return balance;
+}
+
+/** Saldo previsto da conta bancária considerando todas as datas (passadas e futuras). */
+export function saldoPrevistoDaConta(account: ContaBancaria, transactions: Transaction[]): number {
+  let balance = Number(account.saldoInicial) || 0;
+  for (const t of transactions) {
+    if (t.tipo === "transferencia") {
+      if (t.account_id === account.id) balance -= Number(t.valor);
+      if (t.destination_account_id === account.id) balance += Number(t.valor);
+    } else if (t.account_id === account.id) {
+      if (t.tipo === "receita") balance += Number(t.valor);
+      else balance -= Number(t.valor);
+    }
+  }
+  return balance;
+}
+
+export function saldoTotalComCaixinhas(accountBalance: number, pockets: Caixinha[]) {
+  return accountBalance + pockets.reduce((total, pocket) => total + pocket.saldo, 0);
+}
+
+/** Used limit = open invoice + all future installments on this card. */
+export function limiteUsado(c: Cartao, txs: Transaction[], cards: Cartao[] = cardsCache, hoje = new Date()) {
+  const aberta = faturaAberta(c, hoje);
+  return txs
+    .filter((t) => cartaoSelecionado(t, c.id, cards) && t.tipo === "despesa" && faturaDe(t, c) >= aberta)
+    .reduce((s, t) => s + t.valor, 0);
+}
+
+export function totalAReceberGeral(
+  contacts?: Contact[] | Contact | null,
+  transactions: Transaction[] = transactionsCache,
+): number {
   if (contacts && !Array.isArray(contacts)) {
     return transactions
       .filter((t) => t.tipo === "despesa" && t.contact_id === contacts.id && !t.is_paid)
@@ -397,95 +1528,24 @@ export function totalAReceberGeral(contacts?: Contact[] | Contact | null, transa
 export function totalAReceberMes(
   contacts: Contact[] | Contact,
   transactions: Transaction[],
-  mes: string = new Date().toISOString().slice(0, 7),
+  mes: string = mesAtualLocal(),
 ): number {
   const list = Array.isArray(contacts) ? contacts : [contacts];
   const contactIds = new Set(list.map((c) => c.id));
   return transactions
     .filter(
-      (transaction) =>
-        transaction.tipo === "despesa" &&
-        Boolean(transaction.contact_id) &&
-        contactIds.has(transaction.contact_id!) &&
-        (transaction.mesReferencia || transaction.data.slice(0, 7)) === mes &&
-        !transaction.is_paid,
+      (t) =>
+        t.tipo === "despesa" &&
+        Boolean(t.contact_id) &&
+        contactIds.has(t.contact_id!) &&
+        (t.mesReferencia || t.data.slice(0, 7)) === mes &&
+        !t.is_paid,
     )
-    .reduce((sum, transaction) => sum + transaction.valor, 0);
+    .reduce((sum, t) => sum + t.valor, 0);
 }
 
 export function totalAReceber(contacts: Contact[], transactions: Transaction[]) {
   return totalAReceberGeral(contacts, transactions);
-}
-
-export function toggleTransactionPaid(id: string): boolean {
-  const tx = load().find((t) => t.id === id);
-  if (!tx) return false;
-  const next = !tx.is_paid;
-  updateTransaction(id, { is_paid: next });
-  return next;
-}
-
-export function setTransactionPaid(id: string, isPaid: boolean) {
-  updateTransaction(id, { is_paid: isPaid });
-}
-
-export function useContacts() {
-  return useSyncExternalStore(
-    (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    loadContacts,
-    () => EMPTY_CONTACTS,
-  );
-}
-export function removeTransaction(id: string) {
-  save(load().filter((t) => t.id !== id));
-  if (typeof window !== "undefined") {
-    api.deleteTransaction(id)
-      .then(() => { listeners.forEach((l) => l()); })
-      .catch((err) => console.warn("Failed to delete from SQLite:", err));
-  }
-}
-export function removeTransactionsByInstallmentGroupId(installmentGroupId: string) {
-  save(load().filter((t) => t.installment_group_id !== installmentGroupId));
-  if (typeof window !== "undefined") {
-    api.deleteTransactionGroup(installmentGroupId)
-      .then(() => { listeners.forEach((l) => l()); })
-      .catch((err) => console.warn("Failed to delete group from SQLite:", err));
-  }
-}
-export function updateTransaction(id: string, patch: Partial<Omit<Transaction, "id">>) {
-  save(load().map((t) => (t.id === id ? { ...t, ...patch } : t)));
-  if (typeof window !== "undefined") {
-    api.updateTransaction(id, patch)
-      .then(() => { listeners.forEach((l) => l()); })
-      .catch((err) => console.warn("Failed to update in SQLite:", err));
-  }
-}
-
-export function updateTransactionsByInstallmentGroupId(installmentGroupId: string, patch: Partial<Omit<Transaction, "id">>) {
-  save(load().map((t) => (t.installment_group_id === installmentGroupId ? { ...t, ...patch } : t)));
-  if (typeof window !== "undefined") {
-    api.updateTransactionGroup(installmentGroupId, patch)
-      .then(() => { listeners.forEach((l) => l()); })
-      .catch((err) => console.warn("Failed to update group in SQLite:", err));
-  }
-}
-
-/**
- * Redefine a data da primeira parcela de um plano (consórcio/financiamento) e reagenda
- * todas as demais mensalmente a partir dela, respeitando a ordem das parcelas.
- */
-export function redatarPlano(ids: string[], primeiraData: string) {
-  const rows = load()
-    .filter((t) => ids.includes(t.id))
-    .sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0) || a.data.localeCompare(b.data));
-  if (!rows.length || !/^\d{4}-\d{2}-\d{2}$/.test(primeiraData)) return;
-  const novaData = new Map(rows.map((t, i) => [t.id, addMonths(primeiraData, i)]));
-  save(load().map((t) => (novaData.has(t.id) ? { ...t, data: novaData.get(t.id)!, mesReferencia: novaData.get(t.id)!.slice(0, 7) } : t)));
-  if (typeof window !== "undefined") {
-    Promise.all([...novaData].map(([id, data]) => api.updateTransaction(id, { data, date: data, mesReferencia: data.slice(0, 7) })))
-      .then(() => { listeners.forEach((l) => l()); })
-      .catch((err) => console.warn("Failed to redate plan in SQLite:", err));
-  }
 }
 
 export interface LongTermPlanSummary {
@@ -500,10 +1560,10 @@ export interface LongTermPlanSummary {
 export function resumirPlanoLongoPrazo(transactions: Transaction[], hoje = new Date()): LongTermPlanSummary {
   const sorted = [...transactions].sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0));
   const firstInstallment = sorted[0]?.parcelaInicial ?? sorted[0]?.parcela ?? 1;
-  const totalParcelas = Math.max(1, ...sorted.map((transaction) => transaction.totalParcelas ?? 1));
+  const totalParcelas = Math.max(1, ...sorted.map((t) => t.totalParcelas ?? 1));
   const valorParcela = sorted[0]?.valor ?? 0;
-  const hojeIso = `${hoje.getFullYear()}-${pad(hoje.getMonth() + 1)}-${pad(hoje.getDate())}`;
-  const datedInstallments = sorted.filter((transaction) => transaction.data <= hojeIso || transaction.is_paid === true).length;
+  const hojeIso = hojeLocal(hoje);
+  const datedInstallments = sorted.filter((t) => t.data <= hojeIso || t.is_paid === true).length;
   const parcelaAtual = Math.min(totalParcelas, firstInstallment - 1 + datedInstallments);
   const totalPago = parcelaAtual * valorParcela;
   const saldoDevedor = Math.max(0, (totalParcelas - parcelaAtual) * valorParcela);
@@ -518,711 +1578,31 @@ export function resumirPlanoLongoPrazo(transactions: Transaction[], hoje = new D
   };
 }
 
-export function anteciparParcelas(groupId: string, count: number, valor: number, hoje = new Date()) {
-  const rows = load()
-    .filter((t) => t.installment_group_id === groupId)
-    .sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0));
-
-  if (!rows.length) return [];
-
-  const targetCount = Math.max(0, Math.min(Math.round(count), rows.length));
-  if (!targetCount) return rows;
-
-  const targetIds = new Set(rows.slice(-targetCount).map((t) => t.id));
-  const iso = hoje.toISOString().slice(0, 10);
-  const next = load().map((t) => (targetIds.has(t.id) ? { ...t, data: iso, valor: Number.isFinite(valor) ? valor : t.valor } : t));
-  save(next);
-  return next.filter((t) => t.installment_group_id === groupId);
-}
-
-// ---- Cartões store ----
-let cardsCache: Cartao[] | null = null;
-const EMPTY_CARDS: Cartao[] = [];
-export function loadCards(): Cartao[] {
-  if (cardsCache) return cardsCache;
-  try {
-    const raw = localStorage.getItem(CARDS_KEY);
-    cardsCache = raw ? JSON.parse(raw) : [];
-    if (!raw) localStorage.setItem(CARDS_KEY, JSON.stringify(cardsCache));
-  } catch {
-    cardsCache = [];
-  }
-  return cardsCache!;
-}
-function saveCards(next: Cartao[]) {
-  cardsCache = next;
-  localStorage.setItem(CARDS_KEY, JSON.stringify(next));
-  listeners.forEach((l) => l());
-}
-export function upsertCard(c: Omit<Cartao, "id"> & { id?: string }) {
-  const cards = loadCards();
-  const id = c.id ?? Math.random().toString(36).slice(2);
-  const updatedCard: Cartao = { ...c, id };
-  const nextCards = c.id && cards.some((x) => x.id === c.id)
-    ? cards.map((x) => (x.id === c.id ? updatedCard : x))
-    : [...cards, updatedCard];
-  saveCards(nextCards);
-
-  // Sync to TransactionAccount & backend API
-  const currentAccounts = loadTransactionAccounts();
-  const match = currentAccounts.find((a) => a.id === id || a.name.toLowerCase() === c.nome.trim().toLowerCase());
-  const accountId = match?.id || id;
-  const nextAccount: TransactionAccount = {
-    id: accountId,
-    name: c.nome.trim(),
-    type: "CREDIT_CARD",
-    closing_day: c.fechamento,
-  };
-  saveTransactionAccounts([
-    ...currentAccounts.filter((a) => a.id !== accountId),
-    nextAccount,
-  ]);
-
-  if (typeof window !== "undefined") {
-    api.updateAccount(accountId, { name: c.nome.trim(), type: "CREDIT_CARD", closing_day: c.fechamento })
-      .catch(() => api.createAccount({ id: accountId, name: c.nome.trim(), type: "CREDIT_CARD", closing_day: c.fechamento }).catch(() => {}));
-  }
-}
-/** Returns false (and does nothing) when the card still has linked transactions. */
-export function deleteCard(id: string): boolean {
-  const cards = loadCards();
-  if (load().some((t) => t.account_id === id || t.cartao === id || (t.conta === "Crédito" && cartaoDe(t, cards) === id))) return false;
-  saveCards(cards.filter((c) => c.id !== id));
-  saveTransactionAccounts(loadTransactionAccounts().filter((account) => account.id !== id));
-  return true;
-}
-export function useCards() {
-  return useSyncExternalStore(
-    (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    loadCards,
-    () => EMPTY_CARDS,
-  );
-}
-
-let accountsCache: ContaBancaria[] | null = null;
-const EMPTY_ACCOUNTS: ContaBancaria[] = [];
-
-export function loadBankAccounts(): ContaBancaria[] {
-  if (accountsCache) return accountsCache;
-  try {
-    const raw = localStorage.getItem(ACCOUNTS_KEY);
-    accountsCache = raw ? JSON.parse(raw) : [];
-    if (!raw) localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accountsCache));
-  } catch {
-    accountsCache = [];
-  }
-  return accountsCache!;
-}
-
-function saveBankAccounts(next: ContaBancaria[]) {
-  accountsCache = next;
-  localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(next));
-  listeners.forEach((listener) => listener());
-}
-
-export function upsertBankAccount(account: Omit<ContaBancaria, "id"> & { id?: string }) {
-  const accounts = loadBankAccounts();
-  if (account.id && accounts.some((item) => item.id === account.id)) {
-    saveBankAccounts(accounts.map((item) => item.id === account.id ? { ...item, ...account, id: item.id } : item));
-    return account.id;
-  }
-  const id = account.id ?? Math.random().toString(36).slice(2);
-  saveBankAccounts([...accounts, { ...account, id }]);
-  return id;
-}
-
-export function deleteBankAccount(id: string): boolean {
-  if (
-    load().some((transaction) => transaction.account_id === id || transaction.conta_bancaria_id === id)
-    || loadCaixinhas().some((pocket) => pocket.contaBancariaId === id)
-  ) return false;
-  saveBankAccounts(loadBankAccounts().filter((account) => account.id !== id));
-  saveTransactionAccounts(loadTransactionAccounts().filter((account) => account.id !== id));
-  return true;
-}
-
-export function useBankAccounts() {
-  return useSyncExternalStore(
-    (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    loadBankAccounts,
-    () => EMPTY_ACCOUNTS,
-  );
-}
-
-function saveTransactionAccounts(next: TransactionAccount[]) {
-  transactionAccountsCache = next;
-  localStorage.setItem(TRANSACTION_ACCOUNTS_KEY, JSON.stringify(next));
-  localStorage.setItem(LEGACY_TRANSACTION_ACCOUNTS_KEY, JSON.stringify(next));
-  listeners.forEach((listener) => listener());
-}
-
-export function loadTransactionAccounts(): TransactionAccount[] {
-  const stored = (() => {
-    if (transactionAccountsCache) return transactionAccountsCache;
-    try {
-      const raw = localStorage.getItem(TRANSACTION_ACCOUNTS_KEY) ?? localStorage.getItem(LEGACY_TRANSACTION_ACCOUNTS_KEY);
-      transactionAccountsCache = raw ? JSON.parse(raw) : [];
-    } catch {
-      transactionAccountsCache = [];
-    }
-    return transactionAccountsCache!;
-  })();
-  const currentAccounts: TransactionAccount[] = [
-    ...loadCards().map((card) => ({ id: card.id, name: card.nome, type: "CREDIT_CARD" as const, closing_day: card.fechamento })),
-    ...loadBankAccounts().map((account) => ({ id: account.id, name: account.nome, type: "CHECKING_ACCOUNT" as const })),
-  ];
-  const merged = new Map(stored.map((account) => [account.id, account]));
-  currentAccounts.forEach((account) => {
-    const existing = merged.get(account.id);
-    merged.set(account.id, {
-      ...existing,
-      ...account,
-      closing_day: account.closing_day ?? existing?.closing_day,
-    });
-  });
-  const accounts = [...merged.values()];
-  if (accounts.length !== stored.length || accounts.some((account, index) => account.id !== stored[index]?.id || account.name !== stored[index]?.name || account.type !== stored[index]?.type || account.closing_day !== stored[index]?.closing_day)) {
-    transactionAccountsCache = accounts;
-    localStorage.setItem(TRANSACTION_ACCOUNTS_KEY, JSON.stringify(accounts));
-    localStorage.setItem(LEGACY_TRANSACTION_ACCOUNTS_KEY, JSON.stringify(accounts));
-  } else {
-    transactionAccountsCache = stored;
-  }
-  return transactionAccountsCache;
-}
-
-export function getTransactionAccount(id: string): TransactionAccount | undefined {
-  return loadTransactionAccounts().find((account) => account.id === id);
-}
-
-export function upsertTransactionAccount(name: string, type: TransactionAccountType): string | null {
-  const normalizedName = name.trim().replace(/\s+/g, " ");
-  if (!normalizedName) return null;
-  const match = loadTransactionAccounts().find((account) => account.type === type && account.name.toLowerCase() === normalizedName.toLowerCase());
-  if (match) return match.id;
-
-  const id = Math.random().toString(36).slice(2);
-  if (type === "CREDIT_CARD") {
-    upsertCard({ id, nome: normalizedName, limite: 5000, fechamento: 5, vencimento: 12 });
-  } else {
-    upsertBankAccount({ id, nome: normalizedName, instituicao: normalizedName, tipo: "corrente", saldoInicial: 0 });
-  }
-  const syncedAccounts = loadTransactionAccounts();
-  if (!syncedAccounts.some((account) => account.id === id)) {
-    saveTransactionAccounts([...syncedAccounts, { id, name: normalizedName, type, closing_day: type === "CREDIT_CARD" ? 5 : undefined }]);
-  }
-  if (typeof window !== "undefined") {
-    api.createAccount({ id, name: normalizedName, type, closing_day: type === "CREDIT_CARD" ? 5 : undefined }).catch(() => {});
-  }
-  return id;
-}
-
-export function useTransactionAccounts() {
-  return useSyncExternalStore(
-    (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    loadTransactionAccounts,
-    () => EMPTY_TRANSACTION_ACCOUNTS,
-  );
-}
-
-export function tipoDaContaTransacao(id: string | null | undefined): TransactionAccountType | undefined {
-  return id ? getTransactionAccount(id)?.type : undefined;
-}
-
-export function cartaoSelecionado(t: Transaction, cardId: string, cards: Cartao[] = loadCards()) {
-  if (Object.prototype.hasOwnProperty.call(t, "account_id")) return t.account_id === cardId;
-  return t.conta === "Crédito" && cartaoDe(t, cards) === cardId;
-}
-
-export function saldoDaConta(account: ContaBancaria, transactions: Transaction[]) {
+/**
+ * Saldo Atual = (receitas realizadas) - (despesas pessoais realizadas).
+ * Transferências e despesas de terceiros (contact_id) NUNCA afetam o saldo mensal.
+ */
+export function calcularSaldoAtual(transactions: Transaction[], hojeIso: string = hojeLocal()): number {
   return transactions
-    .filter((transaction) => transaction.conta_bancaria_id === account.id)
-    .reduce((balance, transaction) => balance + (transaction.tipo === "receita" ? transaction.valor : -transaction.valor), account.saldoInicial);
-}
-
-let pocketsCache: Caixinha[] | null = null;
-const EMPTY_POCKETS: Caixinha[] = [];
-
-export function loadCaixinhas(): Caixinha[] {
-  if (pocketsCache) return pocketsCache;
-  try {
-    const raw = localStorage.getItem(POCKETS_KEY);
-    pocketsCache = raw ? JSON.parse(raw) : [];
-    if (!raw) localStorage.setItem(POCKETS_KEY, JSON.stringify(pocketsCache));
-  } catch {
-    pocketsCache = [];
-  }
-  return pocketsCache!;
-}
-
-function saveCaixinhas(next: Caixinha[]) {
-  pocketsCache = next;
-  localStorage.setItem(POCKETS_KEY, JSON.stringify(next));
-  listeners.forEach((listener) => listener());
-}
-
-export function upsertCaixinha(pocket: Omit<Caixinha, "id"> & { id?: string }) {
-  const pockets = loadCaixinhas();
-  if (pocket.id && pockets.some((item) => item.id === pocket.id)) {
-    saveCaixinhas(pockets.map((item) => item.id === pocket.id ? { ...item, ...pocket, id: item.id } : item));
-    return pocket.id;
-  }
-  const id = Math.random().toString(36).slice(2);
-  saveCaixinhas([...pockets, { ...pocket, id }]);
-  return id;
-}
-
-export function deleteCaixinha(id: string) {
-  saveCaixinhas(loadCaixinhas().filter((pocket) => pocket.id !== id));
-}
-
-export function useCaixinhas() {
-  return useSyncExternalStore(
-    (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    loadCaixinhas,
-    () => EMPTY_POCKETS,
-  );
-}
-
-export function saldoTotalComCaixinhas(accountBalance: number, pockets: Caixinha[]) {
-  return accountBalance + pockets.reduce((total, pocket) => total + pocket.saldo, 0);
-}
-
-/** Invoice month that is currently open for a card. */
-export function faturaAberta(c: Cartao, hoje = new Date()) {
-  const d = new Date(hoje.getFullYear(), hoje.getMonth() + (hoje.getDate() >= c.fechamento ? 1 : 0), 1);
-  return ym(d.getFullYear(), d.getMonth());
-}
-/** Used limit = open invoice + all future installments on this card. */
-export function limiteUsado(c: Cartao, txs: Transaction[], cards: Cartao[], hoje = new Date()) {
-  const aberta = faturaAberta(c, hoje);
-  return txs
-    .filter((t) => cartaoSelecionado(t, c.id, cards) && t.tipo === "despesa" && faturaDe(t, c) >= aberta)
-    .reduce((s, t) => s + t.valor, 0);
-}
-
-export function useTransactions() {
-  return useSyncExternalStore(
-    (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
-    load,
-    () => EMPTY,
-  );
-}
-
-export const brl = (v: number) => v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-
-const normalizeText = (value: string) => value
-  .toLowerCase()
-  .normalize("NFD")
-  .replace(/[\u0300-\u036f]/g, "")
-  .replace(/\s+/g, " ")
-  .trim();
-
-const KEYWORDS: [RegExp, string][] = [
-  [/cons[oó]rcio|consorcio/i, "Consórcio"],
-  [/financiamento|financiar|financiado|financiada/i, "Financiamento"],
-  [/ifood|delivery|restaurante|lanchonete|lanche|almoco|almo[cç]o|jantar|mercado|supermercado|padaria|pizza|cafe|caf[eé]|sorvete|comida|delivery/i, "Alimentação"],
-  [/uber|99|onibus|[ôo]nibus|metro|metr[ôo]|taxi|gasolina|combust[ií]vel|estacionamento|transporte|carro/i, "Transporte"],
-  [/aluguel|condom[ií]nio|luz|[aá]gua|internet|energia|iptu|moradia|apartamento|casa/i, "Moradia"],
-  [/cinema|netflix|spotify|show|bar|viagem|jogo|streaming|parque|lazer/i, "Lazer"],
-  [/farm[aá]cia|m[eé]dico|rem[eé]dio|academia|consulta|dentista|clinica|hospital|plano|psicologo|psicologa/i, "Saúde"],
-  [/roupa|amazon|loja|shopping|presente|tv|celular|notebook|sof[aá]|geladeira|eletronico|eletrodomestico|smartphone|perfume/i, "Compras"],
-  [/curso|livro|faculdade|universidade|escola|mensalidade|material escolar|apostila/i, "Educação"],
-  [/sal[aá]rio|salario|bonus|b[oó]nus/i, "Salário"],
-  [/freela|freelance|projeto|cliente/i, "Freelance"],
-];
-
-const AMOUNT_PATTERN = /(?:r\$\s*|rs\s*)?((?:\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:[.,]\d{1,2})?))/i;
-
-function normalizeAmount(raw: string) {
-  const lastComma = raw.lastIndexOf(",");
-  const lastDot = raw.lastIndexOf(".");
-  if (lastComma >= 0 && lastDot >= 0) {
-    return lastComma > lastDot ? raw.replace(/\./g, "").replace(",", ".") : raw.replace(/,/g, "");
-  }
-  if (lastComma >= 0) {
-    return /^\d{1,3}(?:,\d{3})+$/.test(raw) ? raw.replace(/,/g, "") : raw.replace(",", ".");
-  }
-  if (lastDot >= 0 && /^\d{1,3}(?:\.\d{3})+$/.test(raw)) return raw.replace(/\./g, "");
-  return raw;
-}
-
-const parseAmount = (raw: string) => {
-  const match = raw.match(AMOUNT_PATTERN);
-  const amount = match?.[1];
-  if (!amount) return null;
-  const value = normalizeAmount(amount);
-  return Number.parseFloat(value);
-};
-
-export type Draft = Omit<Transaction, "id"> & { parcelas: number };
-
-export type StrictTransactionType = "EXPENSE" | "INCOME" | "TRANSFER";
-export interface StrictFinancialTransaction {
-  type: StrictTransactionType;
-  amount: number;
-  description: string;
-  category: string;
-  account: string | null;
-  account_id?: string | null;
-  account_name: string | null;
-  installments: number;
-  date: string;
-  expense_owner: ExpenseOwner;
-  contact_id?: string | null;
-  contact_name: string | null;
-  installmentCurrent?: number;
-  asset_value?: number;
-  is_recurring?: boolean;
-  is_paid?: boolean;
-}
-export interface StrictFinancialExtraction {
-  transactions: StrictFinancialTransaction[];
-}
-
-function parseInstallments(text: string) {
-  const installmentPhrase = text.match(/\bparcela\s+(\d{1,3})\s+de\s+(\d{1,3})\b/i);
-  if (installmentPhrase) {
-    const total = Number(installmentPhrase[2]);
-    return Number.isFinite(total) ? Math.max(1, Math.min(999, total)) : 1;
-  }
-  const fraction = text.match(/\b\d{1,3}\s*\/\s*(\d{1,3})\b/);
-  if (fraction) {
-    const total = Number(fraction[1]);
-    return Number.isFinite(total) ? Math.max(1, Math.min(999, total)) : 1;
-  }
-  const match = text.match(/(?:parcelado\s+em|em)\s*(\d{1,3})\s*(?:x|vezes|parcelas)?\b|\b(\d{1,3})\s*(?:x|vezes|parcelas)\b/i);
-  if (!match) return 1;
-  const value = Number(match[1] ?? match[2]);
-  return Number.isFinite(value) ? Math.max(1, Math.min(999, value)) : 1;
-}
-
-function parseInstallmentCurrent(text: string) {
-  const fraction = text.match(/\b(\d{1,3})\s*\/\s*\d{1,3}\b/);
-  const phrase = text.match(/\bparcela\s+(\d{1,3})\s+de\s+\d{1,3}\b/i);
-  const current = Number(fraction?.[1] ?? phrase?.[1]);
-  if (!Number.isFinite(current)) return undefined;
-  return Number.isFinite(current) ? Math.max(1, Math.min(999, current)) : undefined;
-}
-
-function parseAssetValue(text: string): number | undefined {
-  const match = text.match(/\b(?:valor\s+da\s+carta|carta|valor\s+do\s+bem|bem\s+financiado|total|financiamento\s+de)\s*(?:de\s+)?(?:r\$\s*)?(\d[\d.,]*)(?:\s*(k))?\b/i);
-  if (!match?.[1]) return undefined;
-  const value = Number.parseFloat(normalizeAmount(match[1]));
-  if (!Number.isFinite(value) || value <= 0) return undefined;
-  return value * (match[2] ? 1000 : 1);
-}
-
-function getCategoryFromText(text: string): string {
-  const normalized = normalizeText(text);
-  const mapping: [RegExp, string][] = [
-    [/cons[oó]rcio|consorcio/i, "Consórcio"],
-    [/financiamento|financiar|financiado|financiada/i, "Financiamento"],
-    [/ifood|delivery|restaurante|lanchonete|lanche|almoco|mercado|supermercado|padaria|pizza|cafe|sorvete|comida|pao|pão|lanche/i, "Alimentação"],
-    [/uber|99|onibus|metro|taxi|gasolina|combustivel|estacionamento|transporte|carro|carona|moto|motocicleta|placa|mecanico|mec[aâ]nica/i, "Transporte"],
-    [/aluguel|condominio|luz|agua|internet|energia|iptu|moradia|apartamento|casa|conta de luz|condominio/i, "Moradia"],
-    [/cinema|netflix|spotify|show|bar|viagem|jogo|streaming|parque|lazer/i, "Lazer"],
-    [/farmacia|medico|remedio|academia|consulta|dentista|clinica|hospital|plano|psicologo/i, "Saúde"],
-    [/curso|livro|faculdade|universidade|escola|mensalidade|material escolar|apostila/i, "Educação"],
-    [/tenis|sapato|roupa|camisa|vestido|calca|jaqueta|casaco|loja|shopping|presente|vestuario|vestuário/i, "Vestuário"],
-    [/salario|sal[aá]rio|bonus|bônus|rendimento|ganho|salario/i, "Salário"],
-  ];
-  const match = mapping.find(([pattern]) => pattern.test(normalized));
-  return match?.[1] ?? "Outros";
-}
-
-function inferStrictType(text: string): StrictTransactionType {
-  const normalized = normalizeText(text);
-  if (/(transferi|transferencia|transferência|enviei|mandei|transfere|transferiu)/i.test(normalized)) return "TRANSFER";
-  if (/(recebi|ganhei|sal[aá]rio|salario|bonus|b[oó]nus|deposito|dep[oó]sito|reembolso|rendimento|vendi)/i.test(normalized)) return "INCOME";
-  return "EXPENSE";
-}
-
-function getStrictAccount(text: string): string | null {
-  const normalized = normalizeText(text);
-  if (/(credito|cart[aã]o|cartao)/i.test(normalized)) return "Cartão de Crédito";
-  if (/(d[eé]bito|debito|pix)/i.test(normalized)) return "Conta Corrente";
-  return null;
-}
-
-function normalizeDescription(raw: string) {
-  const withoutSignals = raw
-    .replace(/^(?:gastei|gastei\s+um|paguei|comprei|compra|recebi|ganhei|vendi|transferi|enviei|mandei)\s+/i, "")
-    .replace(/^(?:r\$\s*|rs\s*)/i, "")
-    .replace(/\b(?:reais|real|brl)\b/gi, " ")
-    .replace(/\bparcela\s+\d{1,3}\s+de\s+\d{1,3}\b/gi, " ")
-    .replace(/\b\d{1,3}\s*\/\s*\d{1,3}\b/g, " ")
-    .replace(/\b\d{1,3}\s*(?:x|vezes|parcelas?)\b/gi, " ")
-    .replace(/\b(?:d[eé]bito|cr[eé]dito|pix)\b/gi, " ")
-    .replace(/\bparcelas?\b/gi, " ")
-    .replace(/^(?:de|da|do|na|no|em|por|para|a\s+|o\s+)\s+/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return withoutSignals.length > 0 ? withoutSignals.charAt(0).toUpperCase() + withoutSignals.slice(1) : "Lançamento";
-}
-
-function inferExpenseOwner(text: string): ExpenseOwner {
-  const personContext = /\b(?:para|pro|pra)\s+(?:(?:o|a)\s+)?[A-ZÀ-Þ][\p{L}-]*/u.test(text);
-  const namedPossessor = /\b(?:do|da)\s+[A-ZÀ-Þ][\p{L}-]+/u.test(text);
-  return personContext || namedPossessor ? "Terceiros" : "Próprio";
-}
-
-function extractContactContext(text: string) {
-  const match = text.match(/\b(?:para|pro|pra|da|do)\s+(?:o\s+|a\s+)?([\p{L}][\p{L}'-]*)\s*$/iu);
-  const candidate = match?.[1]?.trim();
-  const genericDestinations = new Set(["casa", "trabalho", "empresa", "rua", "conta", "cartao", "cartão", "mercado", "praia"]);
-  if (!match || !candidate || genericDestinations.has(normalizeText(candidate))) return null;
-  return { name: candidate, match };
-}
-
-function splitIntoClauses(text: string) {
-  const segments = text
-    .split(/\s*(?:;|(?<!\d),(?!\d)|\s+e\s+|\s+\band\b\s+|\s+\bmais\b\s+)\s*/i)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return segments.length > 0 ? segments : [text.trim()];
-}
-
-function extractSingleTransaction(text: string, contacts: Contact[], accounts: TransactionAccount[]): StrictFinancialTransaction | null {
-  const amountMatch = text.match(AMOUNT_PATTERN);
-  const amountToken = amountMatch?.[1];
-  if (!amountMatch || !amountToken) return null;
-
-  const amount = Number.parseFloat(normalizeAmount(amountToken));
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-
-  const contactContext = extractContactContext(text);
-  const descriptionText = contactContext
-    ? text.slice(0, contactContext.match.index) + text.slice((contactContext.match.index ?? 0) + contactContext.match[0].length)
-    : text;
-  const description = normalizeDescription(descriptionText.replace(amountMatch[0], "").trim());
-  if (!description || description === "Lançamento") return null;
-
-  const type = inferStrictType(text);
-  const date = /ontem/i.test(text) ? new Date(Date.now() - 86400000).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
-  const installmentCurrent = parseInstallmentCurrent(text);
-  const installments = parseInstallments(text);
-  const assetValue = parseAssetValue(text);
-  const contact = contactContext
-    ? contacts.find((item) => item.name.toLowerCase() === contactContext.name.toLowerCase())
-    : undefined;
-  const normalizedInput = normalizeText(text);
-  const sortedAccounts = [...accounts].sort((a, b) => b.name.length - a.name.length);
-  const mentionedAccount = sortedAccounts.find((account) => normalizeText(account.name).length > 0 && normalizedInput.includes(normalizeText(account.name)));
-
-  const category = getCategoryFromText(text);
-  const isAssinatura = category === "Assinatura / Fixo";
-
-  return {
-    type,
-    amount,
-    description,
-    category,
-    account: getStrictAccount(text),
-    account_id: mentionedAccount?.id ?? null,
-    account_name: mentionedAccount?.name ?? null,
-    installments,
-    date,
-    ...(installmentCurrent ? { installmentCurrent } : {}),
-    ...(assetValue ? { asset_value: assetValue } : {}),
-    ...(isAssinatura ? { is_recurring: true } : {}),
-    expense_owner: type === "EXPENSE" && (contactContext || inferExpenseOwner(text) === "Terceiros") ? "Terceiros" : "Próprio",
-    ...(contact ? { contact_id: contact.id } : {}),
-    contact_name: contactContext ? contact?.name ?? contactContext.name : null,
-  };
-}
-
-export function extractFinancialTransactions(text: string, contacts: Contact[] = [], accounts: TransactionAccount[] = []): StrictFinancialExtraction {
-  const clauses = splitIntoClauses(text);
-  const transactions = clauses
-    .map((clause) => extractSingleTransaction(clause, contacts, accounts))
-    .filter((item): item is StrictFinancialTransaction => item !== null);
-
-  if (transactions.length === 0) {
-    return { transactions: [{
-      type: "EXPENSE",
-      amount: 0,
-      description: "Lançamento",
-      category: "Outros",
-      account: null,
-      account_id: null,
-      account_name: null,
-      installments: 1,
-      date: new Date().toISOString().slice(0, 10),
-      expense_owner: "Próprio",
-      contact_name: null,
-    }] };
-  }
-
-  return { transactions };
-}
-
-export function parseMessage(text: string): Draft | null {
-  const normalized = normalizeText(text);
-  const parcelas = parseInstallments(normalized);
-  const parcelaAtual = parseInstallmentCurrent(normalized);
-  const clean = normalized.replace(/\bparcela\s+\d{1,3}\s+de\s+\d{1,3}\b|\b\d{1,3}\s*\/\s*\d{1,3}\b|(?:em|parcelado\s+em)\s+\d{1,3}\s*(?:x|vezes|parcelas)?|\b\d{1,3}\s*(?:x|vezes|parcelas)\b/gi, " ");
-  const valor = parseAmount(clean) ?? parseAmount(text) ?? 0;
-  if (!valor) return null;
-  const tipo: TxType = /(recebi|ganhei|sal[aá]rio|salario|entrou|freela|vendi|deposito|dep[oó]sito|transfer[eê]ncia|reembolso|bonus|b[oó]nus|rendimentos)/i.test(normalized) ? "receita" : "despesa";
-  const categoria = KEYWORDS.find(([r]) => r.test(normalized))?.[1] ?? "Outros";
-  let conta = /cr[eé]dito|cart[aã]o|credito|cartao/i.test(normalized) ? "Crédito" : /pix/i.test(normalized) ? "Pix" : /dinheiro|esp[eé]cie/i.test(normalized) ? "Dinheiro" : "Débito";
-  if (parcelas > 1) conta = "Crédito";
-  const cards = loadCards();
-  const cartao = conta === "Crédito"
-    ? (cards.find((c) => normalized.includes(c.nome.toLowerCase().replace(/^cart[aã]o\s+/, ""))) ?? cards[0])?.id
-    : undefined;
-  const data = iso(/ontem/i.test(normalized) ? 1 : 0);
-  const descricao = text.trim().length > 60 ? text.trim().slice(0, 57) + "..." : text.trim();
-  return { tipo, valor, categoria, conta, descricao, data, cartao, parcelas, ...(parcelaAtual ? { parcela: parcelaAtual } : {}), ...(parcelas > 1 ? { totalParcelas: parcelas, parcelaInicial: parcelaAtual ?? 1 } : {}) };
-}
-
-/**
- * Automatically renews recurring subscriptions from the previous month into the current month
- * if they haven't been launched yet.
- */
-export function processarRecorrencias(hoje: Date = new Date()): Transaction[] {
-  const allTxs = load();
-  const currentMonth = ym(hoje.getFullYear(), hoje.getMonth());
-  const prevDate = new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1);
-  const prevMonth = ym(prevDate.getFullYear(), prevDate.getMonth());
-
-  // Find all active subscriptions from previous month
-  const prevSubscriptions = allTxs.filter(
-    (t) => t.categoria === "Assinatura / Fixo" && t.is_recurring === true && t.data.startsWith(prevMonth),
-  );
-
-  if (prevSubscriptions.length === 0) return [];
-
-  // Group by normalized description to get latest record per subscription
-  const grouped = new Map<string, Transaction>();
-  for (const sub of prevSubscriptions) {
-    const key = sub.descricao.trim().toLowerCase();
-    const existing = grouped.get(key);
-    if (!existing || sub.data.localeCompare(existing.data) > 0) {
-      grouped.set(key, sub);
-    }
-  }
-
-  const currentYear = hoje.getFullYear();
-  const currentMonth0 = hoje.getMonth();
-  const maxDays = new Date(currentYear, currentMonth0 + 1, 0).getDate();
-
-  const toClone: Transaction[] = [];
-
-  for (const [key, candidate] of grouped.entries()) {
-    const alreadyLaunched = allTxs.some(
-      (t) =>
-        t.categoria === "Assinatura / Fixo" &&
-        t.data.startsWith(currentMonth) &&
-        t.descricao.trim().toLowerCase() === key,
-    );
-
-    if (!alreadyLaunched) {
-      const origDay = Number(candidate.data.split("-")[2]) || 1;
-      const targetDay = Math.min(origDay, maxDays);
-      const newDate = `${currentYear}-${pad(currentMonth0 + 1)}-${pad(targetDay)}`;
-
-      const subAccount = candidate.account_id ? getTransactionAccount(candidate.account_id) : undefined;
-      const isCard = subAccount?.type === "CREDIT_CARD" || candidate.conta === "Crédito" || Boolean(candidate.cartao);
-      const card = isCard ? (loadCards().find((c) => c.id === (subAccount?.id || candidate.cartao)) ?? loadCards()[0]) : undefined;
-      const closingDay = card?.fechamento ?? 5;
-      const newMesRef = computeTransactionMesReferencia(newDate, isCard ? "CREDIT_CARD" : subAccount?.type, closingDay);
-
-      const cloned: Transaction = {
-        ...candidate,
-        id: Math.random().toString(36).slice(2),
-        data: newDate,
-        mesReferencia: newMesRef,
-        is_recurring: true,
-        is_paid: false,
-        parcela: undefined,
-        totalParcelas: undefined,
-        installment_group_id: undefined,
-        parcelaInicial: undefined,
-      };
-      toClone.push(cloned);
-    }
-  }
-
-  if (toClone.length > 0) {
-    save([...toClone, ...allTxs]);
-    if (typeof window !== "undefined") {
-      api.createTransactions(toClone).catch((err) => console.warn("Failed to sync cloned recurring to SQLite:", err));
-    }
-  }
-
-  return toClone;
-}
-
-/**
- * Cancels recurring renewal for an Assinatura / Fixo expense by setting is_recurring to false
- * on the latest recorded entry for that subscription.
- */
-export function cancelarRenovacaoAssinatura(idOrTxOrDesc: string | Transaction): boolean {
-  const txs = load();
-  const target = typeof idOrTxOrDesc === "string"
-    ? (txs.find((t) => t.id === idOrTxOrDesc) ?? txs.find((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === idOrTxOrDesc.trim().toLowerCase()))
-    : idOrTxOrDesc;
-  if (!target) return false;
-
-  const targetDesc = target.descricao.trim().toLowerCase();
-  const matches = txs
-    .filter((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === targetDesc)
-    .sort((a, b) => b.data.localeCompare(a.data));
-
-  const latest = matches[0] ?? target;
-  updateTransaction(latest.id, { is_recurring: false });
-  return true;
-}
-
-/**
- * Reactivates recurring renewal for an Assinatura / Fixo expense.
- */
-export function reativarRenovacaoAssinatura(idOrTxOrDesc: string | Transaction): boolean {
-  const txs = load();
-  const target = typeof idOrTxOrDesc === "string"
-    ? (txs.find((t) => t.id === idOrTxOrDesc) ?? txs.find((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === idOrTxOrDesc.trim().toLowerCase()))
-    : idOrTxOrDesc;
-  if (!target) return false;
-
-  const targetDesc = target.descricao.trim().toLowerCase();
-  const matches = txs
-    .filter((t) => t.categoria === "Assinatura / Fixo" && t.descricao.trim().toLowerCase() === targetDesc)
-    .sort((a, b) => b.data.localeCompare(a.data));
-
-  const latest = matches[0] ?? target;
-  updateTransaction(latest.id, { is_recurring: true });
-  return true;
-}
-/**
- * Saldo Atual = (receitas realizadas) - (despesas pessoais realizadas). "Realizada" = data <= hoje.
- * Despesas de terceiros (contact_id) NUNCA afetam o saldo: sao tratadas a parte em "Terceiros".
- */
-export function calcularSaldoAtual(transactions: Transaction[], hojeIso: string = new Date().toISOString().slice(0, 10)): number {
-  return transactions
-    .filter((t) => t.data <= hojeIso && !(t.tipo === "despesa" && t.contact_id))
+    .filter((t) => t.tipo !== "transferencia" && t.data <= hojeIso && !(t.tipo === "despesa" && t.contact_id))
     .reduce((sum, t) => sum + (t.tipo === "receita" ? t.valor : -t.valor), 0);
 }
-/** Mês de referência efetivo da transação. */
+
 export function mesReferenciaDe(t: Transaction): string {
   if (t.mesReferencia) return t.mesReferencia;
   const account = t.account_id ? getTransactionAccount(t.account_id) : undefined;
-  const isCreditCard = account?.type === "CREDIT_CARD" || t.conta === "Crédito" || Boolean(t.cartao);
-  if (isCreditCard) {
-    const card = loadCards().find((c) => c.id === (t.account_id || t.cartao) || (account?.name && c.nome.toLowerCase() === account.name.toLowerCase()));
-    const closingDay = account?.closing_day ?? card?.fechamento ?? 5;
+  if (t.tipo !== "transferencia" && account?.type === "CREDIT_CARD") {
+    const card = cardsCache.find((c) => c.id === t.account_id);
+    const closingDay = account.closing_day ?? card?.fechamento ?? 5;
     return computeTransactionMesReferencia(t.data, "CREDIT_CARD", closingDay);
   }
-  return t.data ? t.data.slice(0, 7) : new Date().toISOString().slice(0, 7);
+  return t.data ? t.data.slice(0, 7) : mesAtualLocal();
 }
 
-/** Transações cujo mês de referência (ou data) pertence ao mês (yyyy-mm). */
 export function transacoesDoMes(transactions: Transaction[], mes: string): Transaction[] {
   return transactions.filter((t) => mesReferenciaDe(t) === mes);
 }
 
-/** Agrupa por dia (data desc). */
 export function agruparPorDia(transactions: Transaction[]): { data: string; items: Transaction[] }[] {
   const map = new Map<string, Transaction[]>();
   for (const t of transactions) {
@@ -1241,19 +1621,6 @@ export function resumoMensal(transactions: Transaction[]) {
   return { entradas, saidas, balanco: entradas - saidas };
 }
 
-/** Desloca um mês yyyy-mm em n meses. */
-export function deslocarMes(mes: string, n: number): string {
-  const [y, m] = mes.split("-").map(Number) as [number, number];
-  const d = new Date(y, m - 1 + n, 1);
-  return ym(d.getFullYear(), d.getMonth());
-}
-
-/**
- * Resumo do mês isolando despesas pessoais de valores a receber de terceiros.
- * - gastos: despesas sem contact_id (terceiros nunca entram aqui)
- * - aReceber: despesas de terceiros ainda pendentes (is_paid !== true)
- * - entradas: receitas
- */
 export function resumoMensalSeparado(transactions: Transaction[]) {
   const gastos = transactions.filter((t) => t.tipo === "despesa" && !t.contact_id).reduce((s, t) => s + t.valor, 0);
   const aReceber = transactions.filter((t) => t.tipo === "despesa" && !!t.contact_id && !t.is_paid).reduce((s, t) => s + t.valor, 0);
@@ -1263,91 +1630,10 @@ export function resumoMensalSeparado(transactions: Transaction[]) {
   return { gastos, aReceber, repasseTerceiros, totalGasto, entradas };
 }
 
-
-/**
- * Initializes synchronization with the local SQLite server.
- */
-export async function initFinanceApiSync() {
-  if (typeof window === "undefined") return;
-  try {
-    const [apiAccounts, apiContacts, apiTxs] = await Promise.all([
-      api.getAccounts().catch(() => null),
-      api.getContacts().catch(() => null),
-      api.getTransactions().catch(() => null),
-    ]);
-
-    if (Array.isArray(apiAccounts)) {
-      const serverAccountIds = new Set(apiAccounts.map((a) => a.id));
-      const localCards = loadCards();
-      let cardsModified = false;
-
-      for (const card of localCards) {
-        const serverAcc = apiAccounts.find((a) => a.id === card.id || a.name.toLowerCase() === card.nome.toLowerCase());
-        if (serverAcc) {
-          if (card.fechamento && serverAcc.closing_day !== card.fechamento) {
-            api.updateAccount(serverAcc.id, { closing_day: card.fechamento }).catch(() => {});
-            serverAcc.closing_day = card.fechamento;
-          } else if (serverAcc.closing_day && !card.fechamento) {
-            card.fechamento = serverAcc.closing_day;
-            cardsModified = true;
-          }
-        }
-      }
-
-      for (const serverAcc of apiAccounts) {
-        if (serverAcc.type === "CREDIT_CARD") {
-          const matchCard = localCards.find((c) => c.id === serverAcc.id || c.nome.toLowerCase() === serverAcc.name.toLowerCase());
-          if (matchCard && serverAcc.closing_day && matchCard.fechamento !== serverAcc.closing_day) {
-            matchCard.fechamento = serverAcc.closing_day;
-            cardsModified = true;
-          }
-        }
-      }
-      if (cardsModified) {
-        saveCards(localCards);
-      }
-
-      for (const local of loadTransactionAccounts()) {
-        if (!serverAccountIds.has(local.id)) {
-          await api.createAccount({ id: local.id, name: local.name, type: local.type, closing_day: local.closing_day })
-            .then(() => apiAccounts.push({ id: local.id, name: local.name, type: local.type, closing_day: local.closing_day }))
-            .catch(() => {});
-        }
-      }
-      transactionAccountsCache = apiAccounts.map((a) => ({ id: a.id, name: a.name, type: a.type, closing_day: a.closing_day }));
-      localStorage.setItem(TRANSACTION_ACCOUNTS_KEY, JSON.stringify(transactionAccountsCache));
-    }
-    if (Array.isArray(apiContacts)) {
-      contactsCache = apiContacts.map((c) => ({ id: c.id, name: c.name }));
-      localStorage.setItem(CONTACTS_KEY, JSON.stringify(contactsCache));
-    }
-    if (Array.isArray(apiTxs)) {
-      // O servidor (SQLite) é a fonte da verdade: nunca reenviar dados locais, senão itens
-      // apagados no banco seriam ressuscitados a partir do localStorage do navegador.
-      cache = apiTxs as unknown as Transaction[];
-      localStorage.setItem(KEY, JSON.stringify(cache));
-    }
-    listeners.forEach((l) => l());
-
-    // Process recurring subscriptions from previous month on the server
-    const recurResult = await api.processRecurring().catch(() => null);
-    if (recurResult && Array.isArray((recurResult as any).items) && (recurResult as any).items.length > 0) {
-      const refreshedTxs = await api.getTransactions().catch(() => null);
-      if (Array.isArray(refreshedTxs)) {
-        cache = refreshedTxs as unknown as Transaction[];
-        localStorage.setItem(KEY, JSON.stringify(cache));
-        listeners.forEach((l) => l());
-      }
-    }
-  } catch (err) {
-    console.warn("Could not sync with SQLite API (offline or not reachable):", err);
-  }
-}
-
-/**
- * React hook to fetch dashboard summary calculated entirely via SQL on SQLite.
- */
-export function useDashboardSummary(month = new Date().toISOString().slice(0, 7)) {
+// ---------------------------------------------------------------------------
+// Summary hooks (SQL aggregated)
+// ---------------------------------------------------------------------------
+export function useDashboardSummary(month = mesAtualLocal()) {
   const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -1364,22 +1650,23 @@ export function useDashboardSummary(month = new Date().toISOString().slice(0, 7)
   }, [month]);
 
   useEffect(() => {
-    fetchSummary();
+    void fetchSummary();
   }, [fetchSummary]);
 
   useEffect(() => {
-    const listener = () => { fetchSummary(); };
+    const listener = () => {
+      void fetchSummary();
+    };
     listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    return () => {
+      listeners.delete(listener);
+    };
   }, [fetchSummary]);
 
   return { summary, loading, refetch: fetchSummary };
 }
 
-/**
- * React hook to fetch third party summary calculated entirely via SQL on SQLite.
- */
-export function useThirdPartySummary(month = new Date().toISOString().slice(0, 7)) {
+export function useThirdPartySummary(month = mesAtualLocal()) {
   const [summary, setSummary] = useState<ThirdPartySummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -1396,60 +1683,47 @@ export function useThirdPartySummary(month = new Date().toISOString().slice(0, 7
   }, [month]);
 
   useEffect(() => {
-    fetchSummary();
+    void fetchSummary();
   }, [fetchSummary]);
 
   useEffect(() => {
-    const listener = () => { fetchSummary(); };
+    const listener = () => {
+      void fetchSummary();
+    };
     listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    return () => {
+      listeners.delete(listener);
+    };
   }, [fetchSummary]);
 
   return { summary, loading, refetch: fetchSummary };
 }
 
-
-/**
- * Zera completamente o aplicativo:
- * - Executa DELETE FROM nas tabelas operacionais do SQLite via API (mantendo schema)
- * - Limpa todos os dados salvos no LocalStorage
- * - Reseta todos os caches em memória da aplicação
- * - Notifica todos os listeners reativos
- */
+// ---------------------------------------------------------------------------
+// Reset (Danger Zone)
+// ---------------------------------------------------------------------------
 export async function zerarAplicativo(): Promise<boolean> {
+  let ok = true;
   if (typeof window !== "undefined") {
     try {
       await api.resetDatabase();
     } catch (err) {
-      console.warn("Could not reset SQLite API (offline or not reachable):", err);
+      ok = false;
+      recordError(err, "Falha ao zerar banco de dados SQLite.");
     }
-
-    try {
-      localStorage.clear();
-      localStorage.setItem(KEY, JSON.stringify([]));
-      localStorage.setItem(CONTACTS_KEY, JSON.stringify([]));
-      localStorage.setItem(TRANSACTION_ACCOUNTS_KEY, JSON.stringify([]));
-      localStorage.setItem(LEGACY_TRANSACTION_ACCOUNTS_KEY, JSON.stringify([]));
-      localStorage.setItem(CARDS_KEY, JSON.stringify([]));
-      localStorage.setItem(ACCOUNTS_KEY, JSON.stringify([]));
-      localStorage.setItem(POCKETS_KEY, JSON.stringify([]));
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(DEFAULT_SETTINGS));
-    } catch (err) {
-      console.warn("Error clearing localStorage:", err);
-    }
+    clearLegacyLocalStorage();
   }
 
-  cache = [];
+  transactionsCache = [];
   contactsCache = [];
-  transactionAccountsCache = [];
   cardsCache = [];
-  accountsCache = [];
+  bankAccountsCache = [];
   pocketsCache = [];
   settingsCache = { ...DEFAULT_SETTINGS };
+  rebuildAccountDerivations();
+  notify();
 
-  listeners.forEach((l) => l());
-
-  return true;
+  return ok;
 }
 
 export const clearAllData = zerarAplicativo;

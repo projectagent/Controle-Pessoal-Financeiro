@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import sqlite3 from "sqlite3";
 import path from "node:path";
+import fs from "node:fs";
 
 describe("Adversarial Empirical Verification: SQLite Schema, Migrations, and Dashboard Queries", () => {
   const run = (db: sqlite3.Database, sql: string, params: any[] = []) =>
@@ -50,9 +51,9 @@ describe("Adversarial Empirical Verification: SQLite Schema, Migrations, and Das
   // =========================================================================
   // SECTION 1: Production database.sqlite Integrity Checks
   // =========================================================================
-  describe("Production database.sqlite Integrity", () => {
+  const prodDbPath = path.resolve(process.cwd(), "database.sqlite");
+  describe.skipIf(!fs.existsSync(prodDbPath))("Production database.sqlite Integrity", () => {
     let prodDb: sqlite3.Database;
-    const prodDbPath = path.resolve(process.cwd(), "database.sqlite");
 
     beforeAll(() => {
       prodDb = new sqlite3.Database(prodDbPath, sqlite3.OPEN_READONLY);
