@@ -8,13 +8,15 @@ import {
   Scripts,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { WifiOff } from "lucide-react";
+import { toast } from "sonner";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { AppNav } from "../components/AppNav";
 import { Toaster } from "../components/ui/sonner";
-import { processarRecorrencias, initFinanceApiSync } from "../lib/finance";
+import { initFinanceApiSync, useApiStatus } from "../lib/finance";
 
 function NotFoundComponent() {
   return (
@@ -122,11 +124,21 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  const apiStatus = useApiStatus();
+  const lastErrorSeqRef = useRef(apiStatus.errorSeq);
 
   useEffect(() => {
     initFinanceApiSync();
-    processarRecorrencias();
   }, []);
+
+  useEffect(() => {
+    if (apiStatus.errorSeq > lastErrorSeqRef.current) {
+      lastErrorSeqRef.current = apiStatus.errorSeq;
+      if (apiStatus.lastError) {
+        toast.error(apiStatus.lastError);
+      }
+    }
+  }, [apiStatus.errorSeq, apiStatus.lastError]);
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -134,6 +146,15 @@ function RootComponent() {
       <div className="flex h-screen flex-col md:flex-row">
         <AppNav />
         <main className="min-h-0 flex-1 overflow-y-auto">
+          {apiStatus.loaded && !apiStatus.online && (
+            <div
+              role="status"
+              className="flex items-center justify-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-300"
+            >
+              <WifiOff className="size-3.5 shrink-0" />
+              <span>Servidor local offline — alterações não serão salvas no database.sqlite até a conexão voltar.</span>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>

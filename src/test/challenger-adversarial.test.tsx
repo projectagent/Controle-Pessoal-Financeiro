@@ -1,26 +1,37 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import React from "react";
 import {
   addTransaction,
   computeTransactionMesReferencia,
+  loadTransactions,
   totalAReceberMes,
   upsertCard,
   upsertTransactionAccount,
   loadTransactionAccounts,
   loadCards,
+  zerarAplicativo,
   type Transaction,
   type Contact,
 } from "@/lib/finance";
 import { Route as ExtratoRoute } from "@/routes/extrato";
+import { startTestServer, type TestServerHandle } from "./helpers/test-server";
 
 describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
-  beforeEach(() => {
+  let srv: TestServerHandle;
+
+  beforeEach(async () => {
     localStorage.clear();
+    srv = await startTestServer();
+    await zerarAplicativo();
     window.HTMLElement.prototype.scrollIntoView = () => {};
     window.HTMLElement.prototype.hasPointerCapture = () => false;
     window.HTMLElement.prototype.setPointerCapture = () => {};
     window.HTMLElement.prototype.releasePointerCapture = () => {};
+  });
+
+  afterEach(async () => {
+    await srv.close();
   });
 
   // =========================================================================
@@ -43,7 +54,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: "card-closing-5",
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Tentativa de Forçar Mês Antigo");
 
       expect(saved).toBeDefined();
@@ -66,7 +77,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: "card-closing-10",
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Compra no Exato Dia de Fechamento");
 
       expect(saved).toBeDefined();
@@ -88,7 +99,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: "card-closing-5",
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Ceia de Fim de Ano Forçada");
 
       expect(saved).toBeDefined();
@@ -110,7 +121,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: "card-closing-10",
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Gasolina Antes do Fechamento");
 
       expect(saved).toBeDefined();
@@ -135,7 +146,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         3
       );
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const installments = txs
         .filter((t) => t.descricao === "Smartphone Parcelado")
         .sort((a, b) => (a.parcela ?? 0) - (b.parcela ?? 0));
@@ -146,7 +157,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
       expect(installments[2].mesReferencia).toBe("2027-01");
     });
 
-    it("correctly identifies credit card from cartao property and overrides explicit mesReferencia", () => {
+    it("correctly identifies credit card from account_id and overrides explicit mesReferencia", () => {
       upsertCard({ id: "card-custom", nome: "Cartão Personalizado", limite: 4000, fechamento: 8, vencimento: 18 });
 
       addTransaction({
@@ -154,13 +165,13 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         valor: 80,
         categoria: "Saúde",
         conta: "Crédito",
-        cartao: "card-custom",
+        account_id: "card-custom",
         descricao: "Remédio Cartão Específico",
         data: "2026-05-15",
         mesReferencia: "2026-05", // Adversarial explicit param
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Remédio Cartão Específico");
 
       expect(saved).toBeDefined();
@@ -187,7 +198,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: account.id,
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Aluguel Mês Seguinte");
 
       expect(saved).toBeDefined();
@@ -209,7 +220,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: account.id,
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Conta de Luz Atrasada");
 
       expect(saved).toBeDefined();
@@ -230,7 +241,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: account.id,
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Padaria Débito Sem Mês Explícito");
 
       expect(saved).toBeDefined();
@@ -252,7 +263,7 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
         account_id: cashAcc.id,
       });
 
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Feira de Domingo Mês Futuro");
 
       expect(saved).toBeDefined();
@@ -391,12 +402,12 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
       const ExtratoComponent = ExtratoRoute.options.component!;
       render(<ExtratoComponent />);
 
-      // Open ManualTransactionDialog
-      const novaTransacaoBtn = screen.getByRole("button", { name: /nova transação/i });
+      // Open TransactionForm dialog
+      const novaTransacaoBtn = screen.getByRole("button", { name: /novo lançamento/i });
       fireEvent.click(novaTransacaoBtn);
 
       // Verify Dialog is open via dialog heading
-      expect(screen.getByRole("heading", { name: "Nova transação" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Novo lançamento" })).toBeInTheDocument();
 
       const mesInput = screen.getByLabelText("Mês de Referência") as HTMLInputElement;
       expect(mesInput).toBeInTheDocument();
@@ -445,11 +456,11 @@ describe("Challenger It2_2 Empirical Adversarial Stress Test Suite", () => {
 
       fireEvent.change(mesInput, { target: { value: "2026-12" } });
 
-      const salvarBtn = screen.getByRole("button", { name: /salvar transação/i });
+      const salvarBtn = screen.getByRole("button", { name: /salvar lançamento/i });
       fireEvent.click(salvarBtn);
 
       // Verify that checking account transaction preserved the custom month "2026-12"
-      const txs: Transaction[] = JSON.parse(localStorage.getItem("fin-transactions-v1") ?? "[]");
+      const txs: Transaction[] = loadTransactions();
       const saved = txs.find((t) => t.descricao === "Pagamento UI Manual");
 
       expect(saved).toBeDefined();

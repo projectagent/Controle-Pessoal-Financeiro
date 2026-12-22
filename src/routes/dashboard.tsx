@@ -10,9 +10,9 @@ import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import {
   brl,
-  calcularSaldoAtual,
   deslocarMes,
   getTransactionAccount,
+  isTransfer,
   transacoesDoMes,
   updateMonthlySpendingLimit,
   useDashboardSummary,
@@ -56,7 +56,6 @@ function Dashboard() {
     return ym(hoje.getFullYear(), hoje.getMonth());
   });
 
-  const hojeIso = new Date().toISOString().slice(0, 10);
   const { summary: sqlSummary } = useDashboardSummary(mes);
   const isSqlSynced = sqlSummary?.month === mes;
 
@@ -83,7 +82,7 @@ function Dashboard() {
 
   const isCartao = (t: (typeof despesasPessoais)[number]) => {
     const acc = t.account_id ? getTransactionAccount(t.account_id) : undefined;
-    return acc?.type === "CREDIT_CARD" || t.conta === "Crédito" || Boolean(t.cartao);
+    return acc?.type === "CREDIT_CARD" || t.payment_method === "Crédito" || t.conta === "Crédito";
   };
 
   const despesasCartaoClient = despesasPessoais
@@ -115,9 +114,9 @@ function Dashboard() {
         .filter((t) => t.tipo === "despesa" && (Boolean(t.contact_id) || t.expense_owner === "Terceiros") && !t.is_paid)
         .reduce((s, t) => s + t.valor, 0);
 
-  // 5. Recent transactions strictly within selected month
+  // 5. Recent transactions strictly within selected month (excluding transfers)
   const recentes = doMes
-    .filter((t) => !t.contact_id)
+    .filter((t) => !t.contact_id && !isTransfer(t))
     .sort((a, b) => b.data.localeCompare(a.data) || b.id.localeCompare(a.id))
     .slice(0, 6);
 

@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, within, act } from "@testing-library/react";
 import React from "react";
 import { Route as TerceirosRoute, ContactExpensesDialog } from "@/routes/terceiros";
-import { brl, type Contact, type Transaction } from "@/lib/finance";
+import { brl, reloadFromServer, zerarAplicativo, type Contact, type Transaction } from "@/lib/finance";
+import { startTestServer, type TestServerHandle } from "./helpers/test-server";
 
 describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
   const contactCarlos: Contact = { id: "c-carlos", name: "Carlos Silva" };
@@ -122,13 +123,37 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
     },
   ];
 
-  beforeEach(() => {
+  let srv: TestServerHandle;
+
+  beforeEach(async () => {
     localStorage.clear();
-    localStorage.setItem("fin-contacts-v1", JSON.stringify([contactCarlos, contactAmanda]));
-    localStorage.setItem("fin-transactions-v1", JSON.stringify(sampleTransactions));
+    srv = await startTestServer();
+    await zerarAplicativo();
+    for (const c of [contactCarlos, contactAmanda]) {
+      await srv.runAsync("INSERT INTO contacts (id, name) VALUES (?, ?)", [c.id, c.name]);
+    }
+    for (const t of sampleTransactions) {
+      await srv.runAsync(
+        `INSERT INTO transactions (id, type, amount, description, category, date, mesReferencia, contact_id, is_paid, payment_method)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          t.id,
+          t.tipo,
+          t.valor,
+          t.descricao,
+          t.categoria,
+          t.data,
+          t.mesReferencia ?? t.data.slice(0, 7),
+          t.contact_id ?? null,
+          t.is_paid ? 1 : 0,
+          t.conta ?? null,
+        ],
+      );
+    }
+    await reloadFromServer();
 
     // Pin system date to November 15, 2026
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-15T12:00:00Z"));
 
     window.HTMLElement.prototype.scrollIntoView = () => {};
@@ -137,8 +162,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
     window.HTMLElement.prototype.releasePointerCapture = () => {};
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
+    await srv.close();
   });
 
   // =========================================================================
@@ -152,9 +178,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
       });
 
       // Open Carlos' expenses modal
-      const verGastosButtons = screen.getAllByRole("button", { name: /ver gastos/i });
+      const carlosRow = screen.getByText(contactCarlos.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(verGastosButtons[0]);
+        fireEvent.click(within(carlosRow).getByRole("button", { name: /ver gastos/i }));
       });
 
       // Check modal heading with contact name
@@ -179,9 +205,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
         render(<TerceirosComponent />);
       });
 
-      const verGastosButtons = screen.getAllByRole("button", { name: /ver gastos/i });
+      const carlosRow = screen.getByText(contactCarlos.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(verGastosButtons[0]);
+        fireEvent.click(within(carlosRow).getByRole("button", { name: /ver gastos/i }));
       });
 
       expect(screen.getByRole("heading", { name: "Novembro 2026" })).toBeInTheDocument();
@@ -511,8 +537,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
       });
 
       // Open Carlos modal
+      const carlosRow = screen.getByText(contactCarlos.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(screen.getAllByRole("button", { name: /ver gastos/i })[0]);
+        fireEvent.click(within(carlosRow).getByRole("button", { name: /ver gastos/i }));
       });
 
       // Scope to the opened modal dialog
@@ -730,9 +757,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
       });
 
       // 1. Open Carlos modal
-      const verGastosButtons = screen.getAllByRole("button", { name: /ver gastos/i });
+      const carlosRow = screen.getByText(contactCarlos.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(verGastosButtons[0]);
+        fireEvent.click(within(carlosRow).getByRole("button", { name: /ver gastos/i }));
       });
 
       const dialog = screen.getByRole("dialog");
@@ -764,9 +791,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
       }
 
       // Re-query Carlos ver gastos button and click
-      const verGastosButtonsAfter = screen.getAllByRole("button", { name: /ver gastos/i });
+      const carlosRowAfter = screen.getByText(contactCarlos.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(verGastosButtonsAfter[0]);
+        fireEvent.click(within(carlosRowAfter).getByRole("button", { name: /ver gastos/i }));
       });
 
       // Assert month reset back to November 2026
@@ -787,8 +814,9 @@ describe("Terceiros — 'Ver gastos' Modal Refactor", () => {
       ).toBeInTheDocument();
 
       // 5. Open Amanda's modal directly
+      const amandaRow = screen.getByText(contactAmanda.name, { selector: "p.truncate" }).closest("div.py-4") as HTMLElement;
       act(() => {
-        fireEvent.click(verGastosButtonsAfter[1]);
+        fireEvent.click(within(amandaRow).getByRole("button", { name: /ver gastos/i, hidden: true }));
       });
 
       const dialogAmanda = screen.getByRole("dialog");

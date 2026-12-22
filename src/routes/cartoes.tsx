@@ -13,10 +13,10 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ContactPicker } from "@/components/ContactPicker";
+import { TransactionForm } from "@/components/TransactionForm";
 import {
-  brl, CATEGORIAS, cartaoDe, cartaoSelecionado, deleteCard, faturaAberta, faturaDe, limiteUsado, removeTransaction,
-  removeTransactionsByInstallmentGroupId, updateTransaction, updateTransactionsByInstallmentGroupId, upsertCard, useCards, useContacts, useTransactions, anteciparParcelas, type Cartao, type Transaction,
+  anteciparParcelas, brl, cartaoSelecionado, deleteCard, deleteTransaction, faturaAberta, faturaDe, limiteUsado,
+  removeTransactionsByInstallmentGroupId, upsertCard, useCards, useContacts, useTransactions, type Cartao, type Transaction,
 } from "@/lib/finance";
 
 export const Route = createFileRoute("/cartoes")({
@@ -104,7 +104,7 @@ function Cartoes() {
                   removeTransactionsByInstallmentGroupId(txToDelete.installment_group_id);
                   toast.success("Compra parcelada excluída com sucesso!");
                 } else {
-                  removeTransaction(txToDelete.id);
+                  deleteTransaction(txToDelete.id);
                   toast.success("Transação excluída");
                 }
                 setTxToDelete(null);
@@ -317,56 +317,11 @@ function CardForm({ initial, onDone }: { initial: Partial<Cartao>; onDone: (id?:
 function TxDialog({ tx, onClose }: { tx: Transaction | null; onClose: () => void }) {
   return (
     <Dialog open={!!tx} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+      <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
         <DialogHeader><DialogTitle>Editar Transação</DialogTitle></DialogHeader>
-        {tx && <TxForm key={tx.id} tx={tx} onDone={onClose} />}
+        {tx && <TransactionForm key={tx.id} idPrefix="card-edit" editingTx={tx} onSuccess={onClose} onCancel={onClose} />}
       </DialogContent>
     </Dialog>
-  );
-}
-
-function TxForm({ tx, onDone }: { tx: Transaction; onDone: () => void }) {
-  const [descricao, setDescricao] = useState(tx.descricao);
-  const [valor, setValor] = useState(tx.valor.toString());
-  const [categoria, setCategoria] = useState(tx.categoria);
-  const [aplicarGrupo, setAplicarGrupo] = useState(false);
-  const [contactId, setContactId] = useState<string | null>(tx.contact_id ?? null);
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const v = Number(valor);
-    if (!(v > 0)) { toast.error("Informe um valor maior que zero"); return; }
-
-    if (tx.installment_group_id && aplicarGrupo) {
-      updateTransactionsByInstallmentGroupId(tx.installment_group_id, { descricao: descricao.trim() || tx.descricao, valor: v, categoria, contact_id: contactId, expense_owner: contactId ? "Terceiros" : "Próprio" });
-      toast.success("Parcelas do grupo atualizadas");
-    } else {
-      updateTransaction(tx.id, { descricao: descricao.trim() || tx.descricao, valor: v, categoria, contact_id: contactId, expense_owner: contactId ? "Terceiros" : "Próprio" });
-      toast.success("Transação atualizada");
-    }
-
-    onDone();
-  };
-
-  return (
-    <form onSubmit={submit} className="grid gap-4">
-      <div className="grid gap-2"><Label htmlFor="t-desc">Descrição</Label><Input id="t-desc" value={descricao} onChange={(e) => setDescricao(e.target.value)} /></div>
-      <div className="grid gap-2"><Label htmlFor="t-val">Valor (R$)</Label><Input id="t-val" type="number" step="0.01" value={valor} onChange={(e) => setValor(e.target.value)} /></div>
-      <div className="grid gap-2">
-        <Label htmlFor="t-cat">Categoria</Label>
-        <select id="t-cat" className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={categoria} onChange={(e) => setCategoria(e.target.value)}>
-          {CATEGORIAS.map((c) => <option key={c}>{c}</option>)}
-        </select>
-      </div>
-      {tx.tipo === "despesa" && <ContactPicker value={contactId} onChange={setContactId} id="edit-expense-contact" />}
-      {tx.installment_group_id && (
-        <label className="flex items-center gap-3 rounded-md border border-border bg-secondary/20 px-3 py-2 text-sm">
-          <input type="checkbox" checked={aplicarGrupo} onChange={(e) => setAplicarGrupo(e.target.checked)} />
-          <span>Aplicar a todas as parcelas deste grupo</span>
-        </label>
-      )}
-      <DialogFooter><Button type="submit">Salvar</Button></DialogFooter>
-    </form>
   );
 }
 

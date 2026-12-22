@@ -37,6 +37,7 @@ import {
   brl,
   deleteContact,
   deslocarMes,
+  mesAtualLocal,
   toggleTransactionPaid,
   totalAReceberGeral,
   totalAReceberMes,
@@ -69,7 +70,7 @@ function Terceiros() {
   const [viewing, setViewing] = useState<Contact | null>(null);
   const [deleting, setDeleting] = useState<Contact | null>(null);
 
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentMonth = mesAtualLocal();
   const { summary: sqlSummary } = useThirdPartySummary(currentMonth);
 
   const receivableMonth = sqlSummary

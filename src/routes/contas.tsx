@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { brl, deleteBankAccount, deleteCaixinha, saldoDaConta, saldoTotalComCaixinhas, useBankAccounts, useCaixinhas, useTransactions, type Caixinha, type ContaBancaria, type TipoContaBancaria, upsertBankAccount, upsertCaixinha } from "@/lib/finance";
+import { brl, deleteBankAccount, deleteCaixinha, saldoDaConta, saldoPrevistoDaConta, saldoTotalComCaixinhas, useBankAccounts, useCaixinhas, useTransactions, type Caixinha, type ContaBancaria, type TipoContaBancaria, upsertBankAccount, upsertCaixinha } from "@/lib/finance";
 
 export const Route = createFileRoute("/contas")({
   head: () => ({
@@ -57,6 +57,8 @@ function Contas() {
             const isNubank = account.instituicao.toLocaleLowerCase("pt-BR").includes("nubank");
             const accountPockets = caixinhas.filter((pocket) => pocket.contaBancariaId === account.id);
             const accountBalance = saldoDaConta(account, transactions);
+            const projectedBalance = saldoPrevistoDaConta(account, transactions);
+            const hasProjectedDiff = Math.abs(projectedBalance - accountBalance) > 0.009;
             const pocketsBalance = accountPockets.reduce((total, pocket) => total + pocket.saldo, 0);
 
             return (
@@ -73,6 +75,11 @@ function Contas() {
                     <div className="text-right">
                       <p className="text-xs text-muted-foreground">Saldo da conta</p>
                       <p className="font-semibold tabular-nums">{brl(accountBalance)}</p>
+                      {hasProjectedDiff && (
+                        <p className="text-[11px] tabular-nums text-muted-foreground">
+                          Previsto: {brl(projectedBalance)}
+                        </p>
+                      )}
                     </div>
                     <Button variant="ghost" size="icon" aria-label={`Editar ${account.nome}`} onClick={() => setForm(account)}><Pencil className="size-4" /></Button>
                     <Button variant="ghost" size="icon" aria-label={`Excluir ${account.nome}`} onClick={() => setToDelete(account)}><Trash2 className="size-4 text-muted-foreground" /></Button>

@@ -4,11 +4,13 @@ import { Route as DashboardRoute } from "@/routes/dashboard";
 import { api, type DashboardSummaryResponse } from "@/lib/api";
 import {
   addTransaction,
+  loadTransactions,
   toggleTransactionPaid,
   upsertTransactionAccount,
   useTransactions,
   zerarAplicativo,
 } from "@/lib/finance";
+import { startTestServer, type TestServerHandle } from "./helpers/test-server";
 
 // Mock Recharts ResponsiveContainer to prevent jsdom dimension issues
 vi.mock("recharts", async () => {
@@ -25,16 +27,19 @@ vi.mock("recharts", async () => {
 const norm = (str: string | null | undefined) => (str || "").replace(/\u00a0/g, " ");
 
 describe("Dashboard — Despesas do Mês Card Breakdown (R1 & R2)", () => {
+  let srv: TestServerHandle;
+
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-15T12:00:00Z"));
-    vi.spyOn(api, "resetDatabase").mockResolvedValue({ success: true, message: "ok" });
+    srv = await startTestServer();
     await zerarAplicativo();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await srv.close();
   });
 
   it("renders consolidated expenses with credit and debit breakdown via SQL synced summary", async () => {
@@ -362,7 +367,7 @@ describe("Dashboard — Despesas do Mês Card Breakdown (R1 & R2)", () => {
     });
 
     // Toggle is_paid on all transactions (simulating checking/unchecking in Extrato)
-    const rawStored = JSON.parse(localStorage.getItem("fin-transactions-v1") || "[]");
+    const rawStored = loadTransactions();
     expect(rawStored.length).toBe(3);
 
     await act(async () => {

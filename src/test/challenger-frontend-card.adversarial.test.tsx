@@ -14,6 +14,7 @@ import {
   zerarAplicativo,
   type Transaction,
 } from "@/lib/finance";
+import { startTestServer, type TestServerHandle } from "./helpers/test-server";
 
 // Mock Recharts ResponsiveContainer to prevent jsdom dimension issues
 vi.mock("recharts", async () => {
@@ -36,6 +37,8 @@ const getMainAmount = (card: HTMLElement) => {
 };
 
 describe("Challenger 2 — Adversarial Verification of Dashboard Despesas Card Detailing", () => {
+  let srv: TestServerHandle;
+
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-15T12:00:00Z"));
@@ -46,13 +49,14 @@ describe("Challenger 2 — Adversarial Verification of Dashboard Despesas Card D
     window.HTMLElement.prototype.setPointerCapture = () => {};
     window.HTMLElement.prototype.releasePointerCapture = () => {};
 
-    vi.spyOn(api, "resetDatabase").mockResolvedValue({ success: true, message: "ok" });
+    srv = await startTestServer();
     await zerarAplicativo();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await srv.close();
   });
 
   // =========================================================================

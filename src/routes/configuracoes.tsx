@@ -55,7 +55,7 @@ function Configuracoes() {
       <div>
         <h1 className="font-display text-2xl font-semibold tracking-tight">Configurações</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Gerenciamento do sistema, armazenamento local SQLite e preferências.
+          Gerenciamento do sistema e armazenamento único no banco SQLite local.
         </p>
       </div>
 
@@ -67,7 +67,9 @@ function Configuracoes() {
           </span>
           <div>
             <h2 className="font-medium">Armazenamento de Dados</h2>
-            <p className="text-xs text-muted-foreground">Banco de dados local físico SQLite (`database.sqlite`)</p>
+            <p className="text-xs text-muted-foreground">
+              Todos os dados (transações, contas, cartões, caixinhas, terceiros e metas) são salvos exclusivamente no <code className="font-mono">database.sqlite</code> local.
+            </p>
           </div>
         </div>
 
@@ -96,8 +98,8 @@ function Configuracoes() {
           <div className="flex-1">
             <h2 className="font-medium text-rose-500">Zona de Perigo (Danger Zone)</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Esta ação é irreversível e excluirá permanentemente todos os registros do banco de dados operacional
-              (transações, parcelas de consórcios, contas bancárias, cartões e contatos), mantendo apenas o schema intacto.
+              Esta ação é irreversível e excluirá permanentemente todos os registros do arquivo <code className="font-mono">database.sqlite</code>
+              (transações, parcelas de consórcios, contas bancárias, cartões, caixinhas, metas e contatos), mantendo apenas o schema intacto.
             </p>
 
             <div className="mt-5">
