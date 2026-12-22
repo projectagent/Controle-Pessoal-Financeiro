@@ -24,8 +24,11 @@ import {
   resumoMensalSeparado,
   toggleTransactionPaid,
   transacoesDoMes,
+  updateTransaction,
+  useContasParaLancamento,
   useContacts,
   useDashboardSummary,
+  useSettings,
   useTransactionAccounts,
   useTransactions,
   ym,
@@ -47,6 +50,8 @@ export const Route = createFileRoute("/extrato")({
 function Extrato() {
   const txs = [...useTransactions()].sort((a, b) => b.data.localeCompare(a.data));
   const accounts = useTransactionAccounts();
+  const { bancarias } = useContasParaLancamento();
+  const settings = useSettings();
   const contacts = useContacts();
   const [accountFilter, setAccountFilter] = useState("__all_accounts__");
   const [manualFormOpen, setManualFormOpen] = useState(false);
@@ -200,7 +205,20 @@ function Extrato() {
                             type="button"
                             role="checkbox"
                             aria-checked={!!t.is_paid}
-                            onClick={() => {
+                            onClick={async () => {
+                              if (!t.is_paid && !t.account_id) {
+                                const defaultAccount = bancarias.find((a) => a.id === settings.default_account_id);
+                                if (defaultAccount) {
+                                  const ok = await updateTransaction(t.id, {
+                                    is_paid: true,
+                                    account_id: defaultAccount.id,
+                                  });
+                                  if (ok) {
+                                    toast.success(`Baixa realizada na conta ${defaultAccount.name}`);
+                                  }
+                                  return;
+                                }
+                              }
                               const next = toggleTransactionPaid(t.id);
                               toast.success(next ? "Transação marcada como paga" : "Transação marcada como pendente");
                             }}

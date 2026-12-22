@@ -1,12 +1,21 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { AlertTriangle, Database, ShieldAlert, Trash2 } from "lucide-react";
+import { AlertTriangle, Database, Landmark, ShieldAlert, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { zerarAplicativo, useTransactions, useContacts, useTransactionAccounts } from "@/lib/finance";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  updateSettings,
+  useContasParaLancamento,
+  useSettings,
+  zerarAplicativo,
+  useTransactions,
+  useContacts,
+  useTransactionAccounts,
+} from "@/lib/finance";
 
 export const Route = createFileRoute("/configuracoes")({
   head: () => ({
@@ -23,6 +32,12 @@ function Configuracoes() {
   const txs = useTransactions();
   const contacts = useContacts();
   const accounts = useTransactionAccounts();
+  const { bancarias } = useContasParaLancamento();
+  const settings = useSettings();
+  const defaultAccountValue =
+    settings.default_account_id && bancarias.some((a) => a.id === settings.default_account_id)
+      ? settings.default_account_id
+      : "__none__";
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
@@ -86,6 +101,53 @@ function Configuracoes() {
             <p className="text-xs text-muted-foreground">Contatos de Terceiros</p>
             <p className="mt-1 font-display text-xl font-bold tabular-nums">{contacts.length}</p>
           </div>
+        </div>
+      </section>
+
+      {/* Conta padrão para dar baixa */}
+      <section className="rounded-xl border border-border bg-card p-5">
+        <div className="flex items-center gap-3">
+          <span className="grid size-9 place-items-center rounded-md bg-secondary text-primary">
+            <Landmark className="size-4" />
+          </span>
+          <div>
+            <h2 className="font-medium">Conta padrão para dar baixa</h2>
+            <p className="text-xs text-muted-foreground">
+              Ao marcar uma transação sem conta vinculada como paga no Extrato, o valor será automaticamente debitado/creditado nesta conta bancária.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 max-w-sm space-y-2">
+          <Label htmlFor="default-account-select">Conta bancária padrão</Label>
+          <Select
+            value={defaultAccountValue}
+            onValueChange={async (value) => {
+              const nextId = value === "__none__" ? null : value;
+              const ok = await updateSettings({ default_account_id: nextId });
+              if (ok) {
+                const name = bancarias.find((a) => a.id === nextId)?.name;
+                toast.success(name ? `Conta padrão definida: ${name}` : "Conta padrão removida");
+              }
+            }}
+          >
+            <SelectTrigger id="default-account-select">
+              <SelectValue placeholder="Nenhuma conta selecionada" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__none__">Nenhuma (não vincular automaticamente)</SelectItem>
+              {bancarias.map((account) => (
+                <SelectItem key={account.id} value={account.id}>
+                  {account.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {bancarias.length === 0 && (
+            <p className="text-xs text-muted-foreground">
+              Cadastre uma conta bancária na aba Contas para selecioná-la aqui.
+            </p>
+          )}
         </div>
       </section>
 

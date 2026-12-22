@@ -67,7 +67,10 @@ export interface Cartao { id: string; nome: string; limite: number; fechamento: 
 export type TipoContaBancaria = "corrente" | "poupanca" | "dinheiro";
 export interface ContaBancaria { id: string; nome: string; instituicao: string; tipo: TipoContaBancaria; saldoInicial: number }
 export interface Caixinha { id: string; contaBancariaId: string; nome: string; saldo: number }
-export interface FinanceSettings { monthly_spending_limit: number }
+export interface FinanceSettings {
+  monthly_spending_limit: number;
+  default_account_id?: string | null;
+}
 
 export interface ApiStatus {
   loaded: boolean;
@@ -99,7 +102,7 @@ export const CATEGORIAS = [
   "Outros",
 ];
 export const CONTAS = ["Débito", "Crédito", "Pix", "Dinheiro"];
-const DEFAULT_SETTINGS: FinanceSettings = { monthly_spending_limit: 2000 };
+const DEFAULT_SETTINGS: FinanceSettings = { monthly_spending_limit: 2000, default_account_id: null };
 export const META_GASTOS = DEFAULT_SETTINGS.monthly_spending_limit;
 
 // Legacy localStorage keys (only read once for one-time migration to SQLite, then deleted)
@@ -646,6 +649,10 @@ export async function reloadFromServer(): Promise<boolean> {
         Number.isFinite(Number(apiSettings.monthly_spending_limit)) && Number(apiSettings.monthly_spending_limit) > 0
           ? Number(apiSettings.monthly_spending_limit)
           : DEFAULT_SETTINGS.monthly_spending_limit,
+      default_account_id:
+        typeof apiSettings.default_account_id === "string" && apiSettings.default_account_id.trim()
+          ? apiSettings.default_account_id
+          : null,
     };
     transactionsCache = apiTxs.map(mapApiTransaction);
 
@@ -676,6 +683,10 @@ export async function initFinanceApiSync(): Promise<void> {
           Number.isFinite(Number(apiSettings.monthly_spending_limit)) && Number(apiSettings.monthly_spending_limit) > 0
             ? Number(apiSettings.monthly_spending_limit)
             : DEFAULT_SETTINGS.monthly_spending_limit,
+        default_account_id:
+          typeof apiSettings.default_account_id === "string" && apiSettings.default_account_id.trim()
+            ? apiSettings.default_account_id
+            : null,
       };
 
       const migrated = await migrateLegacyLocalStorageOnce(
